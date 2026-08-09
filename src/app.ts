@@ -3,7 +3,7 @@ import cors from "cors";
 import path from "path";
 import { fileURLToPath } from "url";
 import { callsRouter } from "./routes/calls.routes.js";
-import { leadsRouter } from "./routes/leads.routes.js";
+import { patientsRouter } from "./routes/patients.routes.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -20,7 +20,7 @@ export function createApp() {
   app.get("/health", (_req, res) => res.json({ status: "ok" }));
 
   app.use("/api/calls", callsRouter);
-  app.use("/api/leads", leadsRouter);
+  app.use("/api/patients", patientsRouter);
 
   return app;
 }

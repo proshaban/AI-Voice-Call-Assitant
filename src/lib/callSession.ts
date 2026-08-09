@@ -1,21 +1,20 @@
 import type WebSocket from "ws";
-import { prisma } from "./prisma.js";
 import {
   getCallContext,
   deleteCallContext,
   phoneForCallId,
   unlinkCallId,
 } from "./callRegistry.js";
-import { startLiveSession, generateCallSummary, LiveTurn, LiveSessionHandle } from "./gemini.js";
+import { startLiveSession, LiveTurn, LiveSessionHandle } from "./gemini.js";
 import { geminiAudioToTwilio, twilioAudioToGemini } from "./audio.js";
-import { buildCallTools, CallToolsState } from "./lead-tools.js";
+import { buildCallTools, CallToolsState } from "./patient-tools.js";
 import { hangupCall, CallProvider } from "./provider.js";
 
 // After the AI calls hangup_call, wait this long before tearing the call down
 // so its goodbye audio finishes playing out.
 const HANGUP_FLUSH_MS = 3000;
 // When the REMOTE side hangs up first, give the AI this long to call
-// save_call_summary before force-closing the Gemini session.
+// book_appointment before force-closing the Gemini session.
 const CALL_END_GRACE_MS = 5000;
 
 /**
@@ -31,7 +30,7 @@ export function handleMediaStream(ws: WebSocket) {
   let streamSid = ""; // Twilio streamSid or Vobiz streamId
   let callId = ""; // Twilio callSid or Vobiz callUuid
   let phone: string | null = null;
-  let leadId: string | null = null;
+  let patientId: string | null = null;
   let liveSession: LiveSessionHandle | null = null;
   let toolState: CallToolsState | null = null;
   const transcript: LiveTurn[] = [];
@@ -101,7 +100,7 @@ export function handleMediaStream(ws: WebSocket) {
           const uuidMatch = extra.match(/callUuid=([^,]+)/);
           if (uuidMatch) callId = uuidMatch[1];
           // extraHeaders don't reliably arrive — fall back to the phone
-          // remembered at initiate/inbound time
+          // remembered at inbound-prep time
           if (!phone && callId) phone = phoneForCallId(callId) ?? null;
         } else {
           provider = "twilio";
@@ -127,16 +126,9 @@ export function handleMediaStream(ws: WebSocket) {
           ws.close();
           return;
         }
-        leadId = ctx.leadId;
+        patientId = ctx.patientId;
 
-        // Lock the lead while the call is live so the dialer can't re-dial
-        await prisma.lead
-          .update({ where: { id: leadId }, data: { onCall: true, callMade: true } })
-          .catch((err) =>
-            console.error("[callSession] Failed to lock lead:", (err as Error).message),
-          );
-
-        const { tools, state } = buildCallTools({ leadId, onHangupRequested });
+        const { tools, state } = buildCallTools({ patientId, onHangupRequested });
         toolState = state;
 
         try {
@@ -184,17 +176,17 @@ export function handleMediaStream(ws: WebSocket) {
   ws.on("close", () => onRemoteEnded());
 
   // The remote party (or provider) ended the stream. If the AI already saved
-  // the summary (or ended the call itself) finalize immediately; otherwise
+  // the booking (or ended the call itself) finalize immediately; otherwise
   // nudge it to save now and give it a short grace period.
   function onRemoteEnded() {
     if (finished || aiEndedCall) {
       finalizeCall();
       return;
     }
-    if (liveSession && leadId && !toolState?.summarySaved) {
-      console.log(`[callSession] Remote ended call — ${CALL_END_GRACE_MS}ms grace for save_call_summary`);
+    if (liveSession && patientId && !toolState?.bookingSaved) {
+      console.log(`[callSession] Remote ended call — ${CALL_END_GRACE_MS}ms grace for book_appointment`);
       liveSession.sendText(
-        "The call has just ended — the line is disconnected and the customer can no longer hear you. Do not say anything further. Immediately call save_call_summary now with your best assessment of the conversation so far.",
+        "The call has just ended — the line is disconnected and the patient can no longer hear you. Do not say anything further. Immediately call book_appointment now with your best assessment of what was agreed.",
       );
       setTimeout(() => finalizeCall(), CALL_END_GRACE_MS);
     } else {
@@ -212,46 +204,18 @@ export function handleMediaStream(ws: WebSocket) {
     if (phone) deleteCallContext(phone);
     if (callId) unlinkCallId(callId);
 
-    if (!leadId) return; // never got a valid start event — nothing to save
+    if (!patientId) return; // never got a valid start event — nothing to save
 
-    try {
-      if (toolState?.summarySaved) {
-        console.log(`[callSession] Call for lead ${leadId} saved by the agent`);
-        return;
-      }
-
-      const spoken = transcript.some((t) => t.text.trim().length > 0);
-      if (!spoken) {
-        // Connected but nobody really spoke — treat as a failed attempt so the
-        // dialer retries (mirrors the TSK Backend cleanup contract).
-        await prisma.lead.update({
-          where: { id: leadId },
-          data: { onCall: false, callMade: false, retry: { increment: 1 } },
-        });
-        console.log(`[callSession] Lead ${leadId}: empty call, queued for retry`);
-        return;
-      }
-
-      // The agent never called save_call_summary — build a fallback summary
-      // from the transcript so the call is still recorded.
-      const summary = await generateCallSummary(transcript);
-      const lead = await prisma.lead.findUnique({
-        where: { id: leadId },
-        select: { summary: true },
-      });
-      const existing = Array.isArray(lead?.summary) ? lead!.summary : [];
-      await prisma.lead.update({
-        where: { id: leadId },
-        data: {
-          summary: [...existing, { text: summary, createdAt: new Date().toISOString() }] as any,
-          onCall: false,
-          callMade: true,
-          retry: 0,
-        },
-      });
-      console.log(`[callSession] Lead ${leadId}: fallback summary saved`);
-    } catch (err) {
-      console.error("[callSession] Failed to finalize call:", err);
+    if (toolState?.bookingSaved) {
+      console.log(`[callSession] Call for patient ${patientId} saved by the agent`);
+      return;
     }
+
+    const spoken = transcript.some((t) => t.text.trim().length > 0);
+    console.log(
+      spoken
+        ? `[callSession] Patient ${patientId}: call ended without a booking being saved`
+        : `[callSession] Patient ${patientId}: empty call, nothing spoken`,
+    );
   }
 }

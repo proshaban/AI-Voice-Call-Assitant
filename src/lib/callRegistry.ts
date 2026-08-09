@@ -1,6 +1,6 @@
 /**
  * Short-lived, in-process store bridging call initiation and the media stream:
- *   1. The dialer/route builds the system prompt and registers it by phone.
+ *   1. The inbound webhook route builds the system prompt and registers it by phone.
  *   2. The provider (Vobiz/Twilio) connects the media stream, which looks the
  *      context back up by phone (Twilio customParameters / Vobiz extraHeaders)
  *      or by provider call id (Vobiz extraHeaders don't always arrive).
@@ -10,7 +10,7 @@
 
 export type CallContext = {
   systemPrompt: string;
-  leadId: string;
+  patientId: string;
   name?: string;
   createdAt: number;
 };

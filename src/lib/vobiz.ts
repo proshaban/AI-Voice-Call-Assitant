@@ -1,81 +1,26 @@
-import { prisma } from "./prisma.js";
-import { getCallContext, linkCallId, phoneForCallId, unlinkCallId } from "./callRegistry.js";
+import { unlinkCallId } from "./callRegistry.js";
 
 /**
- * Vobiz telephony provider (default). Plivo-compatible REST API + a
- * bidirectional mulaw/8k media stream that connects to our /api/calls/stream
- * WebSocket. Ported from the TSK Backend VobizService, minus the multi-tenant
- * configure table — credentials come straight from env.
+ * Vobiz telephony provider (default) — inbound only. Plivo-compatible REST
+ * API for hangup + the answer/hangup XML for the bidirectional mulaw/8k
+ * media stream that connects to our /api/calls/stream WebSocket.
  */
 
 const VOBIZ_API_BASE = "https://api.vobiz.ai/api/v1";
 
-const MAX_CALL_RETRIES = parseInt(process.env.MAX_CALL_RETRIES || "3", 10);
-
-// Hangup causes that mean the callee never actually talked to us → retry.
-const FAILED_CALL_STATUSES = [
-  "no-answer",
-  "busy",
-  "failed",
-  "cancel",
-  "canceled",
-  "rejected",
-  "timeout",
-];
-
 function creds() {
   const authId = process.env.VOBIZ_AUTH_ID;
   const authToken = process.env.VOBIZ_AUTH_TOKEN;
-  const from = process.env.VOBIZ_PHONE_NUMBER;
-  if (!authId || !authToken || !from) {
-    throw new Error(
-      "Missing Vobiz env vars: VOBIZ_AUTH_ID, VOBIZ_AUTH_TOKEN, VOBIZ_PHONE_NUMBER",
-    );
+  if (!authId || !authToken) {
+    throw new Error("Missing Vobiz env vars: VOBIZ_AUTH_ID, VOBIZ_AUTH_TOKEN");
   }
-  return { authId, authToken, from };
+  return { authId, authToken };
 }
 
 function publicBaseUrl(): string {
   const url = process.env.PUBLIC_BASE_URL;
   if (!url) throw new Error("Missing PUBLIC_BASE_URL env var (public https URL)");
   return url.replace(/\/$/, "");
-}
-
-/**
- * Places an outbound call. Vobiz hits /api/calls/vobiz/answer when the call
- * is answered (we return Stream XML), and /api/calls/vobiz/hangup when it
- * ends. Returns the request UUID which identifies the call from then on.
- */
-export async function initiateVobizCall(phone: string): Promise<{ callUuid: string }> {
-  const { authId, authToken, from } = creds();
-  const base = publicBaseUrl();
-
-  const res = await fetch(`${VOBIZ_API_BASE}/Account/${authId}/Call/`, {
-    method: "POST",
-    headers: {
-      "X-Auth-ID": authId,
-      "X-Auth-Token": authToken,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      // Vobiz expects E.164 without the leading "+"
-      from: from.replace(/^\+/, ""),
-      to: phone.replace(/^\+/, ""),
-      answer_url: `${base}/api/calls/vobiz/answer?phone=${encodeURIComponent(phone)}`,
-      answer_method: "POST",
-      hangup_url: `${base}/api/calls/vobiz/hangup`,
-      hangup_method: "POST",
-    }),
-  });
-
-  if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`Vobiz call failed (${res.status}): ${detail}`);
-  }
-
-  const data = (await res.json()) as { request_uuid: string };
-  linkCallId(data.request_uuid, phone);
-  return { callUuid: data.request_uuid };
 }
 
 /**
@@ -116,44 +61,7 @@ export async function hangupVobizCall(callUuid: string): Promise<void> {
   }
 }
 
-/**
- * Hangup webhook bookkeeping. On a failed call (no-answer/busy/...), release
- * the lead and bump retry so the dialer cron tries again; once retries are
- * exhausted, record the failure in the lead's summary history.
- */
-export async function handleVobizHangup(callUuid: string, callStatus: string): Promise<void> {
-  const phone = phoneForCallId(callUuid);
+/** Hangup webhook bookkeeping — just releases the call-id registry entry. */
+export async function handleVobizHangup(callUuid: string): Promise<void> {
   unlinkCallId(callUuid);
-
-  if (!FAILED_CALL_STATUSES.includes(callStatus)) return;
-  if (!phone) return;
-
-  const ctx = getCallContext(phone);
-  const leadId = ctx?.leadId;
-  if (!leadId) return;
-
-  try {
-    const updated = await prisma.lead.update({
-      where: { id: leadId },
-      data: { callMade: false, onCall: false, retry: { increment: 1 } },
-      select: { retry: true, summary: true },
-    });
-    console.log(`[vobiz] Retry ${updated.retry} for lead ${leadId} (status: ${callStatus})`);
-
-    if (updated.retry >= MAX_CALL_RETRIES) {
-      const existing = Array.isArray(updated.summary) ? updated.summary : [];
-      await prisma.lead.update({
-        where: { id: leadId },
-        data: {
-          summary: [
-            ...existing,
-            { text: "Call didn't answer.", createdAt: new Date().toISOString() },
-          ] as any,
-        },
-      });
-      console.warn(`[vobiz] Lead ${leadId} exceeded max retries (${MAX_CALL_RETRIES})`);
-    }
-  } catch (err) {
-    console.error(`[vobiz] handleVobizHangup failed: ${(err as Error).message}`);
-  }
 }

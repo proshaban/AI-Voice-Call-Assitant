@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<title>Lead Call Assistant — Local Test</title>
+<title>Hospital Call Assistant — Local Test</title>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 760px; margin: 24px auto; padding: 0 16px; background: #0f1115; color: #e6e6e6; }
   h1 { font-size: 1.2rem; }
@@ -22,20 +22,30 @@
 </style>
 </head>
 <body>
-<h1>🎙️ Lead Call Assistant — Local Test (browser mic ↔ Gemini)</h1>
+<h1>🎙️ Hospital Call Assistant — Local Test (browser mic ↔ Gemini)</h1>
 
 <fieldset>
-  <legend>1. Pick or create a lead</legend>
+  <legend>1. Pick or create a patient</legend>
   <div>
-    <label>Lead</label>
+    <label>Patient</label>
     <select id="leadSelect"></select>
     <button id="refreshLeads" type="button">↻</button>
   </div>
   <div style="margin-top:8px; border-top: 1px dashed #333; padding-top: 8px;">
-    <div><label>Name</label><input id="newName" placeholder="Test Client" /></div>
+    <div><label>Name</label><input id="newName" placeholder="Test Patient" /></div>
     <div><label>Phone</label><input id="newPhone" placeholder="+919999999999" /></div>
-    <div><label>Job</label><input id="newJob" placeholder="E-commerce website" /></div>
-    <button id="createLead" type="button">Create test lead</button>
+    <div>
+      <label>Treatment</label>
+      <select id="newTreatment">
+        <option value="">— none yet —</option>
+        <option value="cardiology">Cardiology</option>
+        <option value="general_physician">General Physician</option>
+        <option value="orthopedics">Orthopedics</option>
+        <option value="gynecology">Gynecology</option>
+        <option value="child_birth">Child Birth (Obstetrics)</option>
+      </select>
+    </div>
+    <button id="createLead" type="button">Create test patient</button>
   </div>
 </fieldset>
 
@@ -68,39 +78,39 @@ function log(cls, text) {
 }
 function setStatus(t) { statusEl.textContent = t; }
 
-// ── Leads ────────────────────────────────────────────────
+// ── Patients ─────────────────────────────────────────────
 async function loadLeads() {
-  const res = await fetch("/api/leads");
+  const res = await fetch("/api/patients");
   const { data } = await res.json();
   leadSelect.innerHTML = "";
-  for (const l of data) {
+  for (const p of data) {
     const opt = document.createElement("option");
-    opt.value = l.id;
-    const calls = Array.isArray(l.summary) ? l.summary.length : 0;
-    opt.textContent = `${l.name} — ${l.phone} (${l.status}/${l.stage}, ${calls} call${calls === 1 ? "" : "s"})`;
+    opt.value = p.id;
+    const booking = p.treatment ? `${p.treatment}/${p.type}${p.doctor ? " — " + p.doctor : ""}` : "no booking yet";
+    opt.textContent = `${p.name} — ${p.phone} (${booking})`;
     leadSelect.appendChild(opt);
   }
   if (!data.length) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "— no leads yet, create one below —";
+    opt.textContent = "— no patients yet, create one below —";
     leadSelect.appendChild(opt);
   }
 }
 document.getElementById("refreshLeads").onclick = loadLeads;
 
 document.getElementById("createLead").onclick = async () => {
-  const name = document.getElementById("newName").value.trim() || "Test Client";
+  const name = document.getElementById("newName").value.trim() || "Test Patient";
   const phone = document.getElementById("newPhone").value.trim() || "+919999999999";
-  const jobDescription = document.getElementById("newJob").value.trim() || null;
-  const res = await fetch("/api/leads", {
+  const treatment = document.getElementById("newTreatment").value || undefined;
+  const res = await fetch("/api/patients", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, phone, jobDescription }),
+    body: JSON.stringify({ name, phone, treatment }),
   });
   const body = await res.json();
   if (!body.success) { log("e", "Create failed: " + body.error); return; }
-  log("s", `Lead created: ${body.data.id}`);
+  log("s", `Patient created: ${body.data.id}`);
   await loadLeads();
   leadSelect.value = body.data.id;
 };
@@ -157,21 +167,21 @@ function stopMic() {
 
 // ── Session ──────────────────────────────────────────────
 startBtn.onclick = async () => {
-  const leadId = leadSelect.value;
-  if (!leadId) { log("e", "Pick or create a lead first."); return; }
+  const patientId = leadSelect.value;
+  if (!patientId) { log("e", "Pick or create a patient first."); return; }
 
   startBtn.disabled = true;
   setStatus("Connecting…");
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/api/calls/monitor?leadId=${encodeURIComponent(leadId)}`);
+  ws = new WebSocket(`${proto}://${location.host}/api/calls/monitor?patientId=${encodeURIComponent(patientId)}`);
   ws.binaryType = "arraybuffer";
 
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) { playChunk(ev.data); return; }
     let msg; try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === "ready") {
-      setStatus(`Live — ${msg.lead.name} (${msg.followUp ? "follow-up" : "new"} call). Speak!`);
-      log("s", `Session ready (${msg.followUp ? "follow-up" : "new"} call prompt).`);
+      setStatus(`Live — ${msg.patient.name}. Speak!`);
+      log("s", "Session ready.");
       stopBtn.disabled = false;
     } else if (msg.type === "transcript") {
       log(msg.role === "user" ? "u" : "a", (msg.role === "user" ? "You: " : "Agent: ") + msg.text);
@@ -206,7 +216,7 @@ function cleanup() {
   startBtn.disabled = false;
   stopBtn.disabled = true;
   setStatus("Idle.");
-  loadLeads(); // refresh summaries/status after the call
+  loadLeads(); // refresh booking info after the call
 }
 
 loadLeads();

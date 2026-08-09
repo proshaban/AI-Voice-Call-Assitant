@@ -1,34 +1,42 @@
 import type WebSocket from "ws";
 import { prisma } from "./prisma.js";
-import { startLiveSession, generateCallSummary, LiveTurn, LiveSessionHandle } from "./gemini.js";
-import { buildCallTools, CallToolsState } from "./lead-tools.js";
-import { buildNewCallPrompt, buildFollowUpPrompt } from "./prompt.js";
+import { startLiveSession, LiveTurn, LiveSessionHandle } from "./gemini.js";
+import { buildCallTools, CallToolsState } from "./patient-tools.js";
+import { buildInboundPrompt } from "./prompt.js";
 
 /**
  * Local browser test session (ported from TSK Backend's monitor stream):
- * browser mic ↔ Gemini Live with the SAME prompts and tools as a real call —
+ * browser mic ↔ Gemini Live with the SAME prompt and tools as a real call —
  * no Vobiz/Twilio, no public URL needed. Audio protocol with the browser:
  *   browser → server: binary PCM16 @ 16kHz frames
  *   server → browser: binary PCM16 @ 24kHz frames + JSON events
  *     { type: "ready" | "interrupted" | "closed" | "error", ... }
  *     { type: "transcript", role: "user" | "model", text }
- * The lead's summary/status really are written to Postgres, so this tests
- * the full save_call_summary loop end-to-end.
+ * The patient's booking really is written to Postgres, so this tests the
+ * full book_appointment loop end-to-end.
  */
-export async function handleMonitorStream(ws: WebSocket, leadId: string) {
+export async function handleMonitorStream(ws: WebSocket, patientId: string) {
   function sendJson(obj: object) {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
   }
 
-  const lead = await prisma.lead.findUnique({ where: { id: leadId } });
-  if (!lead) {
-    sendJson({ type: "error", message: `Lead ${leadId} not found` });
+  const patient = await prisma.patient.findUnique({ where: { id: patientId } });
+  if (!patient) {
+    sendJson({ type: "error", message: `Patient ${patientId} not found` });
     ws.close();
     return;
   }
 
-  const hasHistory = Array.isArray(lead.summary) && lead.summary.length > 0;
-  const systemPrompt = hasHistory ? buildFollowUpPrompt(lead) : buildNewCallPrompt(lead);
+  const systemPrompt = buildInboundPrompt({
+    id: patient.id,
+    name: patient.name,
+    phone: patient.phone,
+    treatment: patient.treatment,
+    type: patient.type,
+    nextDate: patient.nextDate,
+    doctor: patient.doctor,
+    isKnown: true,
+  });
 
   let liveSession: LiveSessionHandle | null = null;
   let toolState: CallToolsState | null = null;
@@ -41,12 +49,7 @@ export async function handleMonitorStream(ws: WebSocket, leadId: string) {
     setTimeout(() => finalize(), 2000);
   }
 
-  // Lock the lead so the dialer doesn't call them mid-test
-  await prisma.lead
-    .update({ where: { id: leadId }, data: { onCall: true, callMade: true } })
-    .catch(() => {});
-
-  const { tools, state } = buildCallTools({ leadId, onHangupRequested });
+  const { tools, state } = buildCallTools({ patientId, onHangupRequested });
   toolState = state;
 
   try {
@@ -73,14 +76,11 @@ export async function handleMonitorStream(ws: WebSocket, leadId: string) {
     console.error("[monitor] Failed to start Gemini session:", err);
     sendJson({ type: "error", message: (err as Error).message });
     ws.close();
-    await prisma.lead.update({ where: { id: leadId }, data: { onCall: false } }).catch(() => {});
     return;
   }
 
-  console.log(
-    `[monitor] Test session started — lead ${leadId} (${lead.phone}), ${hasHistory ? "follow-up" : "new"} prompt`,
-  );
-  sendJson({ type: "ready", followUp: hasHistory, lead: { name: lead.name, phone: lead.phone } });
+  console.log(`[monitor] Test session started — patient ${patientId} (${patient.phone})`);
+  sendJson({ type: "ready", patient: { name: patient.name, phone: patient.phone } });
   // Kick off the conversation — the agent speaks first, like on a real call.
   liveSession.sendText("The call just connected. Begin the conversation now.");
 
@@ -100,39 +100,10 @@ export async function handleMonitorStream(ws: WebSocket, leadId: string) {
     sendJson({ type: "closed" });
     if (ws.readyState === ws.OPEN) ws.close();
 
-    try {
-      if (toolState?.summarySaved) {
-        console.log(`[monitor] Test call for lead ${leadId} saved by the agent`);
-        return;
-      }
-
-      // Test sessions shouldn't queue dialer retries — just unlock the lead
-      // and, if there was a real conversation, save a fallback summary.
-      const spoken = transcript.some((t) => t.text.trim().length > 0);
-      if (!spoken) {
-        await prisma.lead.update({ where: { id: leadId }, data: { onCall: false } });
-        return;
-      }
-
-      const summary = await generateCallSummary(transcript);
-      const fresh = await prisma.lead.findUnique({
-        where: { id: leadId },
-        select: { summary: true },
-      });
-      const existing = Array.isArray(fresh?.summary) ? fresh!.summary : [];
-      await prisma.lead.update({
-        where: { id: leadId },
-        data: {
-          summary: [
-            ...existing,
-            { text: `[test call] ${summary}`, createdAt: new Date().toISOString() },
-          ] as any,
-          onCall: false,
-        },
-      });
-      console.log(`[monitor] Lead ${leadId}: fallback test summary saved`);
-    } catch (err) {
-      console.error("[monitor] Finalize failed:", (err as Error).message);
-    }
+    console.log(
+      toolState?.bookingSaved
+        ? `[monitor] Test call for patient ${patientId} saved by the agent`
+        : `[monitor] Test call for patient ${patientId} ended without a booking`,
+    );
   }
 }

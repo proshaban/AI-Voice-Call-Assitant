@@ -7,49 +7,37 @@ datasource db {
   provider = "postgresql"
 }
 
-// Lead pipeline status — is this lead/project moving?
-enum LeadStatus {
-  active
-  pending
-  ongoing
-  completed
+// Hospital specialty the patient's appointment is for.
+enum Treatment {
+  cardiology
+  general_physician
+  orthopedics
+  gynecology
+  child_birth
 }
 
-// Project delivery stage for leads that convert into work.
-enum LeadStage {
-  first_meet
-  designing
-  development
-  testing
-  debugging
-  delivery
+// regular = scheduled 30-min checkup slot; emergency = urgent/triage, no slot.
+enum BookingType {
+  regular
+  emergency
 }
 
-model Lead {
-  id             String     @id @default(uuid())
-  name           String
-  phone          String
-  jobDescription String?    @map("job_description")
-  budget         String?
-  timeline       String?
-  // Array of { text: string, createdAt: ISO string } — one entry per call.
-  summary        Json       @default("[]")
-  status         LeadStatus @default(active)
-  stage          LeadStage  @default(first_meet)
-  nextDate       DateTime?  @map("next_date")
-
-  // Dialer bookkeeping (same contract as the TSK Backend dialer):
-  // callMade — an AI call has been initiated/completed for this lead.
-  // onCall   — a call is live right now, so the cron must not re-dial.
-  // retry    — failed dial attempts (no-answer/busy); capped by MAX_CALL_RETRIES.
-  callMade Boolean @default(false) @map("call_made")
-  onCall   Boolean @default(false) @map("on_call")
-  retry    Int     @default(0)
+model Patient {
+  id        String      @id @default(uuid())
+  name      String
+  phone     String
+  treatment Treatment?
+  type      BookingType @default(regular)
+  // Scheduled checkup slot (10:00-20:00 IST, 30-min steps). Null for
+  // emergency bookings (no fixed slot) or before anything is booked.
+  nextDate  DateTime?   @map("next_date")
+  // Name of the doctor assigned, picked by the agent from the duty roster.
+  doctor    String?
 
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
   @@index([phone])
   @@index([nextDate])
-  @@map("leads")
+  @@map("patients")
 }

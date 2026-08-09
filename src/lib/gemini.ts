@@ -14,7 +14,6 @@ const ai = new GoogleGenAI({ apiKey });
 // Same live model + voice as the TSK Backend calls module
 const LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || "gemini-3.1-flash-live-preview";
 const GEMINI_VOICE = process.env.GEMINI_VOICE || "Charon";
-const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || "gemini-2.0-flash";
 
 export type LiveTurn = { role: "user" | "model"; text: string };
 
@@ -46,7 +45,7 @@ export type LiveTool = {
 
 /**
  * Opens a Gemini Live session for one phone call, wired up with
- * function-calling tools (save_call_summary / hangup_call).
+ * function-calling tools (book_appointment / hangup_call).
  */
 export async function startLiveSession(
   systemPrompt: string,
@@ -99,7 +98,7 @@ export async function startLiveSession(
             callbacks.onAudio(audioPart.inlineData.data);
           }
 
-          // Transcripts (used for the fallback post-call summary)
+          // Transcripts (kept for post-call logging)
           const inputTranscript = message?.serverContent?.inputTranscription?.text;
           if (inputTranscript) {
             callbacks.onTranscriptTurn({ role: "user", text: inputTranscript });
@@ -163,32 +162,4 @@ export async function startLiveSession(
       }
     },
   };
-}
-
-/** Fallback: turns a raw transcript into a short call summary when the AI
- *  never managed to call save_call_summary itself. */
-export async function generateCallSummary(turns: LiveTurn[]): Promise<string> {
-  if (turns.length === 0) {
-    return "The call connected but no meaningful conversation was recorded.";
-  }
-
-  const transcript = turns
-    .map((t) => `${t.role === "user" ? "Client" : "Agent"}: ${t.text}`)
-    .join("\n");
-
-  const result = await ai.models.generateContent({
-    model: TEXT_MODEL,
-    contents: [
-      {
-        role: "user",
-        parts: [
-          {
-            text: `Summarize this sales call for a software development service in 50-150 words of plain prose: what the client wants built, budget/timeline if mentioned, their interest level, and the agreed next step.\n\nTRANSCRIPT:\n${transcript}`,
-          },
-        ],
-      },
-    ],
-  });
-
-  return result.text?.trim() || "Summary could not be generated.";
 }
