@@ -51,6 +51,13 @@
 
 <fieldset>
   <legend>2. Talk to the agent</legend>
+  <div>
+    <label>Scenario</label>
+    <select id="scenarioSelect">
+      <option value="new">New caller (no appointment on file)</option>
+      <option value="followup">Follow-up (returning patient, has a record)</option>
+    </select>
+  </div>
   <button id="startBtn" type="button">▶ Start test call</button>
   <button id="stopBtn" type="button" class="stop" disabled>■ End call</button>
   <div id="status">Idle.</div>
@@ -62,8 +69,11 @@
 const logEl = document.getElementById("log");
 const statusEl = document.getElementById("status");
 const leadSelect = document.getElementById("leadSelect");
+const scenarioSelect = document.getElementById("scenarioSelect");
 const startBtn = document.getElementById("startBtn");
 const stopBtn = document.getElementById("stopBtn");
+
+let patientsById = {};
 
 let ws = null;
 let micCtx = null, micStream = null, micNode = null;
@@ -82,6 +92,7 @@ function setStatus(t) { statusEl.textContent = t; }
 async function loadLeads() {
   const res = await fetch("/api/patients");
   const { data } = await res.json();
+  patientsById = Object.fromEntries(data.map((p) => [p.id, p]));
   leadSelect.innerHTML = "";
   for (const p of data) {
     const opt = document.createElement("option");
@@ -96,8 +107,18 @@ async function loadLeads() {
     opt.textContent = "— no patients yet, create one below —";
     leadSelect.appendChild(opt);
   }
+  syncScenarioToSelection();
 }
 document.getElementById("refreshLeads").onclick = loadLeads;
+
+// Default the scenario to whatever actually matches the selected patient's
+// record, but the tester can still flip it before starting the call — e.g.
+// force "Follow-up" on a fresh, no-history patient to test that branch.
+function syncScenarioToSelection() {
+  const p = patientsById[leadSelect.value];
+  scenarioSelect.value = p && p.treatment ? "followup" : "new";
+}
+leadSelect.addEventListener("change", syncScenarioToSelection);
 
 document.getElementById("createLead").onclick = async () => {
   const name = document.getElementById("newName").value.trim() || "Test Patient";
@@ -113,6 +134,7 @@ document.getElementById("createLead").onclick = async () => {
   log("s", `Patient created: ${body.data.id}`);
   await loadLeads();
   leadSelect.value = body.data.id;
+  syncScenarioToSelection();
 };
 
 // ── Audio playback (server sends PCM16 @ 24kHz binary) ───
@@ -170,18 +192,22 @@ startBtn.onclick = async () => {
   const patientId = leadSelect.value;
   if (!patientId) { log("e", "Pick or create a patient first."); return; }
 
+  const known = scenarioSelect.value === "followup";
+
   startBtn.disabled = true;
   setStatus("Connecting…");
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/api/calls/monitor?patientId=${encodeURIComponent(patientId)}`);
+  ws = new WebSocket(
+    `${proto}://${location.host}/api/calls/monitor?patientId=${encodeURIComponent(patientId)}&known=${known}`,
+  );
   ws.binaryType = "arraybuffer";
 
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) { playChunk(ev.data); return; }
     let msg; try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === "ready") {
-      setStatus(`Live — ${msg.patient.name}. Speak!`);
-      log("s", "Session ready.");
+      setStatus(`Live — ${msg.patient.name} (${msg.scenario === "followup" ? "follow-up" : "new caller"}). Speak!`);
+      log("s", `Session ready — scenario: ${msg.scenario === "followup" ? "follow-up / returning patient" : "new caller"}.`);
       stopBtn.disabled = false;
     } else if (msg.type === "transcript") {
       log(msg.role === "user" ? "u" : "a", (msg.role === "user" ? "You: " : "Agent: ") + msg.text);

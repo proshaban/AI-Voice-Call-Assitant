@@ -15,7 +15,11 @@ import { buildInboundPrompt } from "./prompt.js";
  * The patient's booking really is written to Postgres, so this tests the
  * full book_appointment loop end-to-end.
  */
-export async function handleMonitorStream(ws: WebSocket, patientId: string) {
+export async function handleMonitorStream(
+  ws: WebSocket,
+  patientId: string,
+  knownOverride?: boolean,
+) {
   function sendJson(obj: object) {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
   }
@@ -27,6 +31,12 @@ export async function handleMonitorStream(ws: WebSocket, patientId: string) {
     return;
   }
 
+  // knownOverride lets the test page force either branch (new caller vs.
+  // returning/follow-up) regardless of whether this patient actually has a
+  // booking on file yet — useful for testing the follow-up flow on a
+  // freshly-created "first time caller" test patient.
+  const isKnown = knownOverride ?? Boolean(patient.treatment);
+
   const systemPrompt = buildInboundPrompt({
     id: patient.id,
     name: patient.name,
@@ -35,7 +45,7 @@ export async function handleMonitorStream(ws: WebSocket, patientId: string) {
     type: patient.type,
     nextDate: patient.nextDate,
     doctor: patient.doctor,
-    isKnown: true,
+    isKnown,
   });
 
   let liveSession: LiveSessionHandle | null = null;
@@ -79,8 +89,14 @@ export async function handleMonitorStream(ws: WebSocket, patientId: string) {
     return;
   }
 
-  console.log(`[monitor] Test session started — patient ${patientId} (${patient.phone})`);
-  sendJson({ type: "ready", patient: { name: patient.name, phone: patient.phone } });
+  console.log(
+    `[monitor] Test session started — patient ${patientId} (${patient.phone}), scenario: ${isKnown ? "follow-up" : "new"}`,
+  );
+  sendJson({
+    type: "ready",
+    patient: { name: patient.name, phone: patient.phone },
+    scenario: isKnown ? "followup" : "new",
+  });
   // Kick off the conversation — the agent speaks first, like on a real call.
   liveSession.sendText("The call just connected. Begin the conversation now.");
 

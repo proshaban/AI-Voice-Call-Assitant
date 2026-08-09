@@ -33,7 +33,11 @@ server.on("upgrade", (req, socket, head) => {
         ws.close();
         return;
       }
-      handleMonitorStream(ws, patientId);
+      // ?known=true forces the "returning patient" prompt branch, ?known=false
+      // forces "new caller" — omit to auto-detect from the patient's record.
+      const knownOverride =
+        query.known === "true" ? true : query.known === "false" ? false : undefined;
+      handleMonitorStream(ws, patientId, knownOverride);
     });
   } else {
     socket.destroy();
