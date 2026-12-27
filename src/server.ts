@@ -1,47 +1,36 @@
 import "dotenv/config";
 import { createServer } from "http";
-import { parse } from "url";
 import { WebSocketServer } from "ws";
 import { createApp } from "./app.js";
+import { assertAdminConfig } from "./lib/adminAuth.js";
+import { takeCall } from "./lib/callRegistry.js";
 import { handleMediaStream } from "./lib/callSession.js";
 import { handleMonitorStream } from "./lib/monitorSession.js";
 
+assertAdminConfig();
+
 const port = parseInt(process.env.PORT || "3000", 10);
+const server = createServer(createApp());
 
-const app = createApp();
-const server = createServer(app);
-
-// Express handles all normal HTTP routes. Two paths need a persistent
-// WebSocket, so we intercept the "upgrade" event ourselves:
-//   /api/calls/stream  — Vobiz/Twilio media stream (real phone calls)
-//   /api/calls/monitor — browser mic test sessions (local testing, ?patientId=)
-const wss = new WebSocketServer({ noServer: true });
+// Two paths carry call audio over a WebSocket, each opened with a one-time token:
+//   /api/calls/stream  — Plivo media stream (real phone calls)
+//   /api/calls/monitor — browser test calls
+const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
 
 server.on("upgrade", (req, socket, head) => {
-  const { pathname, query } = parse(req.url || "", true);
-
-  if (pathname === "/api/calls/stream") {
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      console.log("[server] Media stream connected");
-      handleMediaStream(ws);
-    });
-  } else if (pathname === "/api/calls/monitor") {
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      const patientId = typeof query.patientId === "string" ? query.patientId : "";
-      if (!patientId) {
-        ws.send(JSON.stringify({ type: "error", message: "patientId query param required" }));
-        ws.close();
-        return;
-      }
-      // ?known=true forces the "returning patient" prompt branch, ?known=false
-      // forces "new caller" — omit to auto-detect from the patient's record.
-      const knownOverride =
-        query.known === "true" ? true : query.known === "false" ? false : undefined;
-      handleMonitorStream(ws, patientId, knownOverride);
-    });
-  } else {
-    socket.destroy();
+  socket.on("error", () => {}); // a reset while refusing must not crash the server
+  const url = new URL(req.url || "/", "http://localhost");
+  const token = url.searchParams.get("token");
+  const phone = url.pathname === "/api/calls/stream";
+  const browser = url.pathname === "/api/calls/monitor";
+  const call = phone || browser ? takeCall(token, phone ? "phone" : "browser") : null;
+  if (!call) {
+    socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+    return;
   }
+  wss.handleUpgrade(req, socket, head, (ws) =>
+    phone ? handleMediaStream(ws, call) : handleMonitorStream(ws, call),
+  );
 });
 
 server.listen(port, () => {

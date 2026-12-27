@@ -1,23 +1,19 @@
 /**
  * Normalizes any phone input into E.164 format.
  *
- * - Already E.164 (starts with "+")            -> returned as-is (digits only after +)
- * - Bare national number (e.g. "9876543210")    -> prefixed with DEFAULT_COUNTRY_CODE
- *
- * DEFAULT_COUNTRY_CODE defaults to "+91" (India) but is configurable via env
- * since this app can call "any number", not just Indian ones.
+ * - Starts with "+"                               -> digits kept
+ * - Longer than a national number, as Plivo sends
+ *   them (e.g. "919876543210")                    -> "+" added
+ * - National number ("9876543210", "09876543210") -> DEFAULT_COUNTRY_CODE added
  */
 export function normalizePhone(raw: string): string {
   if (!raw) throw new Error("Phone number is required");
 
   const trimmed = raw.trim();
+  const digits = trimmed.replace(/\D/g, "");
+  if (trimmed.startsWith("+")) return `+${digits}`;
 
-  if (trimmed.startsWith("+")) {
-    return "+" + trimmed.slice(1).replace(/\D/g, "");
-  }
-
-  const digitsOnly = trimmed.replace(/\D/g, "");
-  const defaultCountryCode = process.env.DEFAULT_COUNTRY_CODE || "+91";
-
-  return `${defaultCountryCode}${digitsOnly}`;
+  const national = digits.replace(/^0+/, "");
+  if (national.length > 10) return `+${national}`;
+  return `${process.env.DEFAULT_COUNTRY_CODE || "+91"}${national}`;
 }
