@@ -7,49 +7,280 @@ datasource db {
   provider = "postgresql"
 }
 
-// Hospital specialty the patient's appointment is for.
-enum Treatment {
-  cardiology
-  general_physician
-  orthopedics
-  gynecology
-  child_birth
+// ── Team ──────────────────────────────────────────────────────────────────
+
+model Role {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  // The Admin role: always has every permission and can't be changed.
+  isSystem    Boolean  @default(false) @map("is_system")
+  // Keys from src/lib/permissions.ts
+  permissions String[]
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+  users       User[]
+
+  @@map("cm_roles")
 }
 
-// regular = scheduled 30-min checkup slot; emergency = urgent/triage, no slot.
-enum BookingType {
-  regular
-  emergency
+model User {
+  id                 String    @id @default(uuid())
+  name               String
+  email              String    @unique
+  passwordHash       String    @map("password_hash")
+  mustChangePassword Boolean   @default(false) @map("must_change_password")
+  active             Boolean   @default(true)
+  // Raised to sign the person out everywhere.
+  tokenVersion       Int       @default(0) @map("token_version")
+  roleId             String    @map("role_id")
+  role               Role      @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+  patients           Patient[]
+  calls              Call[]
+  summaries          Summary[]
+
+  @@index([roleId])
+  @@map("cm_users")
+}
+
+// ── Clients and patients ──────────────────────────────────────────────────
+
+// A person who calls: one per phone number, with one or more patients.
+model Client {
+  id        String    @id @default(uuid())
+  name      String?
+  // 10 digits, without country code
+  phone     String    @unique
+  // The AI never calls this client by itself.
+  doNotCall Boolean   @default(false) @map("do_not_call")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  patients  Patient[]
+  calls     Call[]
+  summaries Summary[]
+
+  @@map("cm_clients")
+}
+
+enum Relation {
+  self
+  spouse
+  child
+  parent
+  other
+}
+
+enum PatientStatus {
+  new
+  walked_in
+  followup
+  operating
+  diagnosed
+  referred
+  completed
 }
 
 model Patient {
-  id        String      @id @default(uuid())
-  name      String
-  phone     String
-  treatment Treatment?
-  type      BookingType @default(regular)
-  // Scheduled checkup slot (10:00-20:00 IST, 30-min steps). Null for
-  // emergency bookings (no fixed slot) or before anything is booked.
-  nextDate  DateTime?   @map("next_date")
-  // Name of the doctor assigned, picked by the agent from the duty roster.
-  doctor    String?
+  id               String        @id @default(uuid())
+  clientId         String        @map("client_id")
+  client           Client        @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  name             String
+  relation         Relation      @default(self)
+  age              Int?
+  weight           Float?
+  problem          String?
+  emergencyCase    Boolean       @default(false) @map("emergency_case")
+  status           PatientStatus @default(new)
+  // Next visit
+  nextDate         DateTime?     @map("next_date")
+  assignedDoctorId String?       @map("assigned_doctor_id")
+  assignedDoctor   Doctor?       @relation(fields: [assignedDoctorId], references: [id], onDelete: SetNull)
+  // Null = the AI. Restrict: a removed member's patients must not drift to the AI.
+  assignedUserId   String?       @map("assigned_user_id")
+  assignedUser     User?         @relation(fields: [assignedUserId], references: [id], onDelete: Restrict)
+  // When the dialer should call next (null = no call due), and failed tries so far.
+  nextCallAt       DateTime?     @map("next_call_at")
+  callAttempts     Int           @default(0) @map("call_attempts")
+  createdAt        DateTime      @default(now()) @map("created_at")
+  updatedAt        DateTime      @updatedAt @map("updated_at")
+  summaries        Summary[]
+  calls            Call[]
 
-  createdAt DateTime @default(now()) @map("created_at")
-  updatedAt DateTime @updatedAt @map("updated_at")
-
-  @@index([phone])
+  @@index([clientId])
+  @@index([assignedUserId])
+  @@index([assignedDoctorId, nextDate])
   @@index([nextDate])
-  @@map("patients")
+  @@index([nextCallAt])
+  @@map("cm_patients")
 }
 
-// Shared Sarvam settings (one row, id = 1), edited through the admin API.
+enum SummarySource {
+  ai
+  manual
+}
+
+model Summary {
+  id          String         @id @default(uuid())
+  clientId    String         @map("client_id")
+  client      Client         @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  // Null when the call was not about one known patient.
+  patientId   String?        @map("patient_id")
+  patient     Patient?       @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  callId      String?        @unique @map("call_id")
+  call        Call?          @relation(fields: [callId], references: [id], onDelete: SetNull)
+  dateTime    DateTime       @default(now()) @map("date_time")
+  // The patient's status at that moment
+  status      PatientStatus?
+  title       String
+  details     String
+  source      SummarySource
+  createdById String?        @map("created_by_id")
+  createdBy   User?          @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([patientId, dateTime])
+  @@index([clientId, dateTime])
+  @@map("cm_summaries")
+}
+
+// ── Doctors ───────────────────────────────────────────────────────────────
+
+model Doctor {
+  id          String         @id @default(uuid())
+  name        String
+  // MS, MBBS…
+  designation String
+  speciality  String
+  slotMinutes Int            @default(30) @map("slot_minutes")
+  active      Boolean        @default(true)
+  createdAt   DateTime       @default(now()) @map("created_at")
+  updatedAt   DateTime       @updatedAt @map("updated_at")
+  timings     DoctorTiming[]
+  patients    Patient[]
+
+  @@map("cm_doctors")
+}
+
+// One shift. A doctor can have several on the same day.
+model DoctorTiming {
+  id       String @id @default(uuid())
+  doctorId String @map("doctor_id")
+  doctor   Doctor @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  // 0 = Sunday … 6 = Saturday
+  weekday  Int
+  // "HH:mm", Indian time
+  start    String
+  end      String
+
+  @@index([doctorId])
+  @@map("cm_doctor_timings")
+}
+
+// ── Calls ─────────────────────────────────────────────────────────────────
+
+enum CallType {
+  inbound_new
+  inbound_followup
+  outbound_new
+  outbound_followup
+}
+
+enum CallStatus {
+  ringing
+  in_progress
+  // Cut off in the middle
+  hangup
+  // The conversation was finished
+  normal_hangup
+  // Inbound, nobody answered
+  missed
+  // Outbound, not answered (also busy and voicemail)
+  no_answer
+}
+
+enum CallHandler {
+  ai
+  member
+}
+
+enum CallQuality {
+  good
+  average
+  poor
+}
+
+enum SummaryState {
+  pending
+  processing
+  done
+  failed
+  skipped
+}
+
+model Call {
+  id              String       @id @default(uuid())
+  type            CallType
+  status          CallStatus   @default(ringing)
+  handledBy       CallHandler  @default(ai) @map("handled_by")
+  userId          String?      @map("user_id")
+  user            User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  clientId        String?      @map("client_id")
+  client          Client?      @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  patientId       String?      @map("patient_id")
+  patient         Patient?     @relation(fields: [patientId], references: [id], onDelete: SetNull)
+  phoneNumberId   String?      @map("phone_number_id")
+  phoneNumber     PhoneNumber? @relation(fields: [phoneNumberId], references: [id], onDelete: SetNull)
+  from            String
+  to              String
+  // 0 = first try
+  retryCount      Int          @default(0) @map("retry_count")
+  quality         CallQuality?
+  qualityReason   String?      @map("quality_reason")
+  callerName      String?      @map("caller_name")
+  purpose         String?
+  // [{ role: "agent" | "caller", text }]. Null = never captured, [] = nobody spoke.
+  transcript      Json?
+  recordingUrl    String?      @map("recording_url")
+  plivoUuid       String?      @unique @map("plivo_uuid")
+  hangupCause     String?      @map("hangup_cause")
+  startedAt       DateTime     @default(now()) @map("started_at")
+  answeredAt      DateTime?    @map("answered_at")
+  endedAt         DateTime?    @map("ended_at")
+  durationSeconds Int?         @map("duration_seconds")
+  // Null until the call has ended.
+  summaryState    SummaryState? @map("summary_state")
+  summaryAttempts Int          @default(0) @map("summary_attempts")
+  summaryAt       DateTime?    @map("summary_at")
+  summary         Summary?
+
+  @@index([clientId, startedAt])
+  @@index([patientId])
+  @@index([userId])
+  @@index([startedAt])
+  @@index([status])
+  @@index([summaryState, summaryAt])
+  @@map("cm_calls")
+}
+
+// ── Settings ──────────────────────────────────────────────────────────────
+
+// "ai" and "calls", validated by src/lib/appSettings.ts.
+model AppSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("cm_app_settings")
+}
+
+// Shared Sarvam settings (one row, id = 1).
 // The JSON is validated by src/lib/sarvam/settings.ts before it is saved.
 model SarvamConfig {
   id        Int      @id @default(1)
   settings  Json
   updatedAt DateTime @updatedAt @map("updated_at")
 
-  @@map("sarvam_config")
+  @@map("cm_sarvam_config")
 }
 
 // API credentials, encrypted with SETTINGS_ENCRYPTION_KEY (AES-256-GCM).
@@ -59,21 +290,22 @@ model Secret {
   last4      String
   updatedAt  DateTime @updatedAt @map("updated_at")
 
-  @@map("secrets")
+  @@map("cm_secrets")
 }
 
-// Every Plivo number the assistant answers. Any count of rows is fine.
+// Every Plivo number the assistant answers and calls from.
 model PhoneNumber {
   id        String   @id @default(uuid())
   number    String   @unique
   label     String
   active    Boolean  @default(true)
-  // Replaces the built-in receptionist prompt for calls to this number.
+  // Replaces the shared personality prompt for calls on this number.
   prompt    String?
   // Only the Sarvam settings that differ from the shared ones.
   settings  Json?
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
+  calls     Call[]
 
-  @@map("phone_numbers")
+  @@map("cm_phone_numbers")
 }

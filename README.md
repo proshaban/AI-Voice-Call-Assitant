@@ -1,20 +1,11 @@
-# Hospital Call Assistant
+# ClinicMate backend
 
-AI voice receptionist for **Sanjeevani Multispeciality Hospital**. It answers
-patient calls on any number of **Plivo** numbers, talks to callers with
-**Sarvam AI**, and books or reschedules visits on a `patients` table in
-**PostgreSQL**. Inbound calls only.
+Backend of a clinic's portal with an AI receptionist on the phone. It answers
+calls, calls patients itself, lets the team call from the browser, and writes a
+summary after every conversation. One clinic, many team members.
 
-## How it works
-
-1. Plivo posts an incoming call to `/api/calls/plivo/inbound`. The dialled
-   number picks the prompt and settings; the caller is looked up by phone.
-2. The answer XML opens a WebSocket (`/api/calls/stream`) with a one-time token.
-3. Each call runs one Sarvam session: speech-to-text (Saaras) → chat model
-   (Sarvam 105B) → text-to-speech (Bulbul). Phone audio stays mulaw 8 kHz all
-   the way, so nothing is converted.
-4. When the caller talks over the agent, playback stops at once.
-5. The agent has two tools: `book_appointment` and `hangup_call`.
+**Express** and **PostgreSQL** (Prisma). Speech and AI only from **Sarvam**,
+phone calls only through **Plivo**.
 
 ## Setup
 
@@ -25,82 +16,160 @@ npm install
 cp .env.example .env      # fill in the values
 npx prisma generate
 npm run prisma:deploy     # creates the tables
+npm run seed              # optional: placeholder doctors, two roles
 npm run dev
 ```
 
-## Admin API
+The first start creates the Admin from `ADMIN_EMAIL` and `ADMIN_PASSWORD`. Then
+save the Sarvam and Plivo keys, add a phone number and set the call settings.
+**Automatic AI calls are off** until someone turns on `autoDialerEnabled`.
 
-Log in, then send the token as `Authorization: Bearer <token>`. It lasts 12
-hours; changing the admin password signs everyone out.
+### Upgrading a database from before the portal
 
-```bash
-BASE=http://localhost:3000
-TOKEN=$(curl -s $BASE/api/admin/login -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"..."}' | jq -r .data.token)
+Old patients become clients with one patient each, and their treatment and
+doctor are kept as text in `problem`. **Rows without an Indian 10-digit number
+are deleted.** Take a backup and list them before `npm run prisma:deploy`:
 
-# API keys: encrypted in the database, only the last 4 characters are ever shown
-curl -X PUT $BASE/api/admin/keys -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"sarvamApiKey":"...","plivoAuthId":"...","plivoAuthToken":"..."}'
-
-# A phone number, with an optional prompt and settings of its own
-curl $BASE/api/admin/numbers -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"number":"+918031234567","label":"Reception","settings":{"tts":{"speaker":"ritu_hi_customer"}}}'
-
-# Shared Sarvam settings: send only what changes
-curl -X PATCH $BASE/api/admin/sarvam-config -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"tts":{"pace":1.2}}'
+```sql
+SELECT * FROM patients WHERE phone !~ '^\+91[1-9][0-9]{9}$';
 ```
 
-| Method | Path | Purpose |
-|---|---|---|
-| POST | `/api/admin/login` | Get a token |
-| GET, PATCH | `/api/admin/sarvam-config` | Read or change the shared settings |
-| GET | `/api/admin/sarvam-config/options` | Models, voices, languages and limits, for a form |
-| GET, PUT | `/api/admin/keys` | See which keys are set, or save new ones |
-| POST | `/api/admin/keys/test` | Check the saved keys with Sarvam and Plivo |
-| GET, POST | `/api/admin/numbers` | List or add numbers |
-| PATCH, DELETE | `/api/admin/numbers/:id` | Change or remove a number |
-| POST | `/api/admin/test-call` | One-time token for a browser test call |
+In `.env`, `ADMIN_EMAIL` replaces `ADMIN_USERNAME`. `/api/admin/*` is now
+`/api/settings/*`.
 
-Changes apply from the next call, without a restart. A number's own settings
-win over the shared ones; send `"settings": null` to go back to the shared ones.
+## How calls work
 
-Other endpoints: `/api/patients` (CRUD, admin login needed), `/health`.
+**Someone calls the clinic**
+1. Plivo posts to `/api/calls/plivo/inbound`. The dialled number picks the voice
+   settings and prompt, the caller's number finds or creates the client.
+2. If `ringMemberFirst` is on, the clinic is open and a team member responsible
+   for one of the client's patients is online, their portal rings first.
+3. Otherwise, or when nobody takes it, the AI answers on the same line.
 
-## Testing without a phone
+**The AI calls** patients assigned to it, at `nextCallAt`: shortly after they are
+added in the portal, and `followupLeadMinutes` before their next visit. Only
+within the calling hours, never clients marked `doNotCall`, and again after
+`retryGapMinutes` when nobody answers. "Call now" skips the wait, not the hours.
 
-Save the Sarvam key, open **http://localhost:3000/test.html**, log in, create a
-patient and start a test call. It uses the same prompt, settings and tools as a
-phone call, so bookings really are saved.
+**A team member calls** from the browser; the server passes the audio on.
+
+**After the call** the transcript becomes a summary with a rating. Without a
+transcript (calls by the team, or a server restart) Plivo's recording is
+transcribed first.
+
+### What the AI may say
+
+It tells a caller only a patient's status, next visit and doctor, and only for
+patients of the number they call from. Problems and summaries are never given to
+the model, so nobody can talk it into reading them out. Callers with a hidden or
+foreign number get no patient data at all.
+
+### Call status
+
+| Status | Meaning |
+|---|---|
+| `ringing`, `in_progress` | Running now |
+| `normal_hangup` | The conversation was finished |
+| `hangup` | It broke off |
+| `missed` | Inbound, nobody talked to them |
+| `no_answer` | Outbound: not picked up, busy, or voicemail |
+
+## API
+
+Send `Authorization: Bearer <token>` from the login. Replies are
+`{ "success": true, "data": … }` or `{ "success": false, "error": "…" }`. Lists
+take `?page=` and `?pageSize=` and add the paging to the reply.
+
+Times are ISO with a timezone (`2027-01-06T11:30:00+05:30`), phone numbers have
+10 digits, weekdays count from 0 = Sunday.
+
+| Path | What it does |
+|---|---|
+| `POST /api/auth/login`, `GET /me`, `POST /change-password` | Email and password. New members must change theirs first |
+| `GET /api/dashboard` | Today's calls, missed calls, visits, emergencies, patients by status |
+| `/api/clients`, `/:id` | List (`q`), add, profile with patients and calls, change, delete |
+| `/api/patients`, `/:id` | List (`q`, `status`, `assignedTo`, `doctorId`, …), add, change, delete |
+| `POST /api/patients/:id/assign` | `{ "type": "ai" }` or `{ "type": "member", "id": "…" }` |
+| `POST /api/patients/:id/call` | The AI calls now |
+| `/api/patients/:id/summaries` | List, write, change, delete |
+| `/api/doctors`, `/:id`, `GET /:id/slots` | Doctors, weekly timings, free slots |
+| `GET /api/calls`, `/:id`, `/:id/recording` | List with filters, one call, its audio |
+| `/api/team`, `POST /:id/reassign`, `GET /assignable` | Members. They are deactivated, not deleted |
+| `/api/roles`, `GET /permissions` | Roles |
+| `/api/settings/ai` | Clinic, agent name, personality, opening and instructions per call type |
+| `/api/settings/calls` | Hours, retries, AI calls on or off, ringing members, recording |
+| `/api/settings/voice` | Sarvam's models, voice, speed |
+| `/api/settings/numbers` | Phone numbers, each with its own prompt and voice settings if wanted |
+| `/api/settings/keys`, `POST /keys/test` | API keys, stored encrypted |
+| `POST /api/settings/test-call` | One-time token for a browser test call |
+
+`GET /ai/defaults`, `/calls/options` and `/voice/options` under `/api/settings`
+give a form its defaults, limits and choices. For settings, send only what
+changes. Changes apply from the next call.
+
+Without `patients.view_all`, a member sees only the patients assigned to them
+and what belongs to those.
+
+### Calls in the browser
+
+`POST /api/calls/agent-ticket` gives a token that works once, for 2 minutes. Open
+`/api/calls/agent?token=…` as a WebSocket and keep it open.
+
+| Portal sends | |
+|---|---|
+| `{ "type": "dial", "patientId" }` | Call a patient |
+| `{ "type": "accept" \| "decline" \| "hangup", "callId" }` | |
+| `{ "type": "ping" }` | Answered with `pong` |
+| binary | Microphone, PCM16 mono 8 kHz |
+
+| Portal receives | |
+|---|---|
+| `ready`, `ringing`, `dialling`, `connected` | |
+| `taken` | A colleague was faster |
+| `ended` with `reason`, `error` with `message` | |
+| binary | The caller, PCM16 mono 8 kHz |
+
+After a lost connection, open a new socket within 15 seconds and the call goes on.
+
+## Trying it without a phone
+
+Save the Sarvam key, open **http://localhost:3000/test.html**, log in, pick a
+patient and one of the four kinds of call. Bookings really are saved; the call
+leaves no record and no summary.
 
 ## Going live on Plivo
 
-1. Make the server public (`ngrok http 3000`) and set `PUBLIC_BASE_URL`.
+1. Make the server public over https and set `PUBLIC_BASE_URL` to exactly that
+   address: webhooks whose Plivo signature doesn't match it are refused.
 2. In the Plivo console, create one application with answer URL
    `{PUBLIC_BASE_URL}/api/calls/plivo/inbound` and hangup URL
    `{PUBLIC_BASE_URL}/api/calls/plivo/hangup`, both POST.
-3. Attach your numbers to that application and add each one in the admin API.
-   Calls to a number that is not added, or not active, are hung up.
+3. Attach your numbers to it and add each one under `/api/settings/numbers`.
+   Calls to other numbers are hung up.
+4. **Turn on "HTTP auth" for recordings** in the console. Without it, anyone who
+   has a recording's address can listen. The portal never shows that address.
 
-Webhooks without a valid Plivo signature are refused, so `PUBLIC_BASE_URL` must
-match the URL in Plivo exactly.
+Outbound calls need no setup in the console.
+
+## Good to know
+
+- **Run a single Node process.** Running calls and online members live in memory.
+- **A restart ends running calls.** They are closed and summarised from the
+  recording.
+- **Reasoning is off by default.** With it on and a small `maxTokens` the model
+  returns empty replies, so at least 1024 tokens are required then.
+- **Doctors from the seed are placeholders.**
+- **Keep `SETTINGS_ENCRYPTION_KEY`.** Without it the API keys have to be entered
+  again, and everyone has to log in again.
+- A number's own `prompt` replaces the personality; the tools and the privacy
+  rules stay.
 
 ## Tests
 
-`TEST_DATABASE_URL` must be an empty throwaway database with the migrations
-applied: the tests delete its data. Sarvam and Plivo are replaced by local fakes.
+`TEST_DATABASE_URL` must be an empty database with the migrations applied, with a
+user who may create databases: every test file works in a copy of its own.
+Sarvam and Plivo are replaced by local fakes.
 
 ```bash
 TEST_DATABASE_URL=postgresql://... npm test
 ```
-
-## Good to know
-
-- **Reasoning is off by default.** With reasoning on and a small `maxTokens`, the
-  model returns empty replies, so the admin API asks for at least 1024 tokens then.
-- **`stt.silenceDurationMs`** is how long a pause ends the caller's turn. Lower
-  answers faster but cuts slow speakers off.
-- **Calls in progress live in memory**, so run a single Node process.
-- **The doctor roster is placeholder data** in `src/lib/prompt.ts`.
-- A number's own `prompt` replaces the hospital prompt, but the two tools stay
-  the hospital's.

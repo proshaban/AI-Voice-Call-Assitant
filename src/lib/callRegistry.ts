@@ -1,5 +1,5 @@
 import { randomBytes } from "crypto";
-import type { SarvamSettings } from "./sarvam/settings.js";
+import type { AiCall } from "./aiCall.js";
 
 /**
  * Hands a prepared call from the HTTP request that set it up to the WebSocket
@@ -9,22 +9,27 @@ import type { SarvamSettings } from "./sarvam/settings.js";
  * Single Node process only — swap for Redis with a TTL if you ever scale out.
  */
 
-export type PreparedCall = {
-  kind: "phone" | "browser";
-  callUuid?: string;
-  patientId: string;
-  systemPrompt: string;
-  /** Snapshot: changes in the admin panel apply from the next call. */
-  settings: SarvamSettings;
-  sarvamApiKey: string;
-  /** Shown on the browser test page. */
-  info?: Record<string, unknown>;
+/** A call on Plivo's media stream. */
+export type PhoneCall = {
+  kind: "phone";
+  callId: string;
+  callUuid: string;
+  /** The AI's part. Null when a team member placed the call. */
+  ai: AiCall | null;
+  /** Team members whose portal rings before the AI answers. */
+  ringFor: string[];
 };
+/** A test call from the browser. */
+export type BrowserCall = { kind: "browser"; ai: AiCall; info: Record<string, unknown> };
+/** A team member's portal, for calls in the browser. */
+export type AgentSocket = { kind: "agent"; userId: string };
+
+export type Prepared = PhoneCall | BrowserCall | AgentSocket;
 
 const TTL_MS = 2 * 60 * 1000;
-const prepared = new Map<string, PreparedCall>();
+const prepared = new Map<string, Prepared>();
 
-export function registerCall(call: PreparedCall): string {
+export function registerCall(call: Prepared): string {
   const token = randomBytes(24).toString("base64url");
   prepared.set(token, call);
   setTimeout(() => prepared.delete(token), TTL_MS).unref();
@@ -32,10 +37,10 @@ export function registerCall(call: PreparedCall): string {
 }
 
 /** Returns the call once, then forgets the token. */
-export function takeCall(token: unknown, kind: PreparedCall["kind"]): PreparedCall | null {
+export function takeCall<K extends Prepared["kind"]>(token: unknown, kind: K): Extract<Prepared, { kind: K }> | null {
   if (typeof token !== "string") return null;
   const call = prepared.get(token);
   if (!call || call.kind !== kind) return null;
   prepared.delete(token);
-  return call;
+  return call as Extract<Prepared, { kind: K }>;
 }

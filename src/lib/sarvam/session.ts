@@ -103,6 +103,13 @@ export class SarvamSession {
     if (!this.ending) this.stt.sendAudio(audio);
   }
 
+  /** A private note the agent reacts to, unless someone is speaking right now. */
+  note(text: string): boolean {
+    if (this.closed || this.ending || this.muted || this.run || this.tts.busy || this.playbackLeftMs() > 0) return false;
+    this.respondTo(text);
+    return true;
+  }
+
   /** The caller is gone. Lets the model use its tools once more, without speaking. */
   async finishSilently(note: string): Promise<void> {
     if (this.closed || this.ending) return this.lastRun;

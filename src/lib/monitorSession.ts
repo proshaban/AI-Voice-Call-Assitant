@@ -1,16 +1,16 @@
 import type WebSocket from "ws";
-import type { PreparedCall } from "./callRegistry.js";
+import type { BrowserCall } from "./callRegistry.js";
 import { buildCallTools } from "./patient-tools.js";
 import { SarvamSession } from "./sarvam/session.js";
 
 /**
  * Browser test call: the same prompt, settings and tools as a phone call, so
- * bookings really are saved. Audio protocol:
+ * bookings really are saved. It leaves no record in `calls` and no summary. Audio protocol:
  *   browser → server: binary PCM16 @ 16 kHz
  *   server → browser: binary PCM16 @ 24 kHz, plus JSON events
  *     { type: "ready" | "transcript" | "interrupted" | "closed" | "error", ... }
  */
-export function handleMonitorStream(ws: WebSocket, call: PreparedCall) {
+export function handleMonitorStream(ws: WebSocket, call: BrowserCall) {
   let finished = false;
   let oddByte: Buffer = Buffer.alloc(0);
 
@@ -19,7 +19,8 @@ export function handleMonitorStream(ws: WebSocket, call: PreparedCall) {
   };
 
   const { tools } = buildCallTools({
-    patientId: call.patientId,
+    call: call.ai,
+    callId: null,
     onHangupRequested: () => {
       void (async () => {
         await session.allAudioSent();
@@ -29,9 +30,9 @@ export function handleMonitorStream(ws: WebSocket, call: PreparedCall) {
   });
 
   const session = new SarvamSession({
-    apiKey: call.sarvamApiKey,
-    settings: call.settings,
-    systemPrompt: call.systemPrompt,
+    apiKey: call.ai.apiKey,
+    settings: call.ai.settings,
+    systemPrompt: call.ai.systemPrompt,
     input: { encoding: "linear16", sampleRate: 16000 },
     output: { codec: "linear16", sampleRate: 24000 },
     tools,

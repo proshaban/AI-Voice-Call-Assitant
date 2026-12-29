@@ -1,130 +1,149 @@
 import type WebSocket from "ws";
-import type { PreparedCall } from "./callRegistry.js";
+import type { AiCall } from "./aiCall.js";
+import { CallGuard, GUARD_DEFAULTS } from "./callGuard.js";
+import type { PhoneCall } from "./callRegistry.js";
+import { CallEnd, callsOnLine, finishCall, markAnswered, TranscriptLine } from "./callRecords.js";
+import { attachMemberLine, ringMembers } from "./memberCalls.js";
 import { buildCallTools } from "./patient-tools.js";
+import { PhoneLine } from "./phoneLine.js";
 import { hangupCall } from "./plivo.js";
 import { SarvamSession } from "./sarvam/session.js";
 
-/** One phone call: Plivo's media stream ↔ a Sarvam session. Both use mulaw 8 kHz. */
+/** Phone calls on Plivo's media stream: who talks on the line, and the AI's part. */
 
-/** After the caller hangs up, how long the agent has to save an agreed booking. */
+/** After the caller hangs up, how long the agent has to save what was agreed. */
 const SAVE_GRACE_MS = 10_000;
-/** Plivo advises at most 16 KB of base64 per message. */
-const MAX_AUDIO_BYTES = 8000;
-const GOODBYE = "goodbye";
 
 const CALLER_GONE =
-  "(The call was cut and the caller can no longer hear you. If you had clearly agreed on an appointment that is not saved yet, call book_appointment now. Otherwise do nothing. Do not say anything.)";
+  "(The call was cut and the caller can no longer hear you. If you had clearly agreed on an appointment that is not saved yet, call book_appointment now. If you know the caller's name or purpose and have not saved it, call save_caller_info now. Otherwise do nothing. Do not say anything.)";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-export function handleMediaStream(ws: WebSocket, call: PreparedCall) {
-  const { patientId } = call;
-  const callUuid = call.callUuid ?? "";
-  let streamId = "";
-  let session: SarvamSession | null = null;
-  let userSpoke = false;
+export function handleMediaStream(ws: WebSocket, call: PhoneCall) {
+  callsOnLine.add(call.callId);
+  const line = new PhoneLine(ws, (plivoUuid) => {
+    if (plivoUuid && plivoUuid !== call.callUuid) {
+      console.error(`[call] Stream does not belong to call ${call.callUuid}`);
+      return line.close();
+    }
+    if (!call.ai) return attachMemberLine(line, call);
+    if (!call.ringFor.length) return runAi(line, call, call.ai);
+    const { ai } = call;
+    ringMembers(line, call, ai, () => runAi(line, call, ai));
+  });
+  // Until someone takes over the line
+  line.onGone = () => void endCall(line, call, { status: "missed", hangupCause: "Hung up before the call began", transcript: [] });
+}
+
+/** Ends the phone call at Plivo and closes its record. */
+export async function endCall(line: PhoneLine, call: { callId: string; callUuid: string }, end: CallEnd) {
+  line.onGone = () => {};
+  line.close();
+  // keepCallAlive="true": closing the stream alone would leave the caller in silence.
+  await hangupCall(call.callUuid).catch((err) => console.error("[call]", (err as Error).message));
+  await finishCall(call.callId, end).catch((err) => console.error(`[call] ${call.callId} not closed:`, err));
+}
+
+function runAi(line: PhoneLine, call: PhoneCall, ai: AiCall) {
+  const { callId, callUuid } = call;
+  const outbound = ai.type.startsWith("outbound");
+  const transcript: TranscriptLine[] = [];
+  let callerSpoke = false;
   let agentEnding = false;
   let finished = false;
-  let onGoodbyePlayed: () => void = () => {};
+  let lastAgentAudio = 0;
 
-  const send = (message: object) => {
-    if (ws.readyState === ws.OPEN && streamId) ws.send(JSON.stringify(message));
-  };
+  const { tools, state } = buildCallTools({ call: ai, callId, onHangupRequested: () => void sayGoodbye() });
 
-  const { tools, state } = buildCallTools({ patientId, onHangupRequested: () => void sayGoodbye() });
+  const session = new SarvamSession({
+    apiKey: ai.apiKey,
+    settings: ai.settings,
+    systemPrompt: ai.systemPrompt,
+    input: { encoding: "mulaw", sampleRate: 8000 },
+    output: { codec: "mulaw", sampleRate: 8000 },
+    tools,
+    callbacks: {
+      onAudio: (audio) => {
+        line.stopRinging();
+        line.play(audio);
+      },
+      onInterrupted: () => {
+        guard.onCallerActivity();
+        line.clear();
+      },
+      onTurn: ({ role, text }) => {
+        const speaker = role === "user" ? "caller" : "agent";
+        if (speaker === "caller") {
+          callerSpoke = true;
+          guard.onCallerText(text);
+        }
+        const last = transcript.at(-1);
+        if (last?.role === speaker) last.text += ` ${text}`;
+        else transcript.push({ role: speaker, text });
+      },
+      onFatal: (err) => void finish("hangup", `The AI failed: ${err.message}`),
+    },
+  });
+
+  const guard = new CallGuard(
+    {
+      lastAgentAudioAt: () => {
+        if (session.playbackLeftMs() > 0) lastAgentAudio = Date.now();
+        return lastAgentAudio;
+      },
+      nudge: (note) => void session.note(note),
+      hangup: (reason) => void finish("hangup", reason),
+    },
+    {
+      ...GUARD_DEFAULTS,
+      // Someone who calls us is never a voicemail.
+      machineWindowMs: outbound ? GUARD_DEFAULTS.machineWindowMs : -1,
+      maxCallMs: ai.maxCallMs,
+    },
+  );
 
   // The agent called hangup_call: let the goodbye play to the end, then hang up.
   async function sayGoodbye() {
-    if (agentEnding || !session) return;
+    if (agentEnding || finished) return;
     agentEnding = true;
+    guard.stop();
     await Promise.race([session.allAudioSent(), sleep(15_000)]);
-    const played = new Promise<void>((resolve) => (onGoodbyePlayed = resolve));
-    send({ event: "checkpoint", streamId, name: GOODBYE });
-    await Promise.race([played, sleep(session.playbackLeftMs() + 1500)]);
-    await finish();
+    await Promise.race([line.played("goodbye"), sleep(session.playbackLeftMs() + 1500)]);
+    await finish("normal_hangup", "Ended by the AI");
   }
 
   async function onCallerGone() {
-    if (finished || agentEnding || !session) return finish();
+    guard.stop();
+    if (finished || agentEnding) return finish("normal_hangup", "Ended by the AI");
     agentEnding = true;
-    if (userSpoke && !state.bookingSaved) {
+    if (callerSpoke && !state.bookingSaved) {
       await Promise.race([session.finishSilently(CALLER_GONE), sleep(SAVE_GRACE_MS)]);
     }
-    await finish();
+    const settled = state.bookingSaved || (state.callerName && state.purpose);
+    await finish(settled ? "normal_hangup" : "hangup", "The caller hung up");
   }
 
-  async function finish() {
+  async function finish(status: "normal_hangup" | "hangup", hangupCause: string) {
     if (finished) return;
     finished = true;
-    session?.close();
-    if (ws.readyState === ws.OPEN) ws.close();
-    // keepCallAlive="true": closing the stream alone would leave the caller in silence.
-    if (callUuid) {
-      await hangupCall(callUuid).catch((err) => console.error("[call]", (err as Error).message));
-    }
-    console.log(`[call] ${callUuid} ended — ${state.bookingSaved ? "booking saved" : "no booking"}`);
+    guard.stop();
+    session.close();
+    // Voicemail, or picked up without a word: nobody was reached.
+    const reached = callerSpoke && !guard.machine;
+    await endCall(line, call, {
+      status: outbound && !reached ? "no_answer" : status,
+      hangupCause,
+      transcript,
+    });
   }
 
-  ws.on("message", (raw) => {
-    let msg: any;
-    try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      return;
-    }
-
-    switch (msg.event) {
-      case "start": {
-        if (session || finished) return;
-        streamId = msg.start?.streamId ?? "";
-        if (!streamId || (msg.start?.callId && msg.start.callId !== callUuid)) {
-          console.error(`[call] Stream does not belong to call ${callUuid}`);
-          void finish();
-          return;
-        }
-        console.log(`[call] ${callUuid} started`);
-        session = new SarvamSession({
-          apiKey: call.sarvamApiKey,
-          settings: call.settings,
-          systemPrompt: call.systemPrompt,
-          input: { encoding: "mulaw", sampleRate: 8000 },
-          output: { codec: "mulaw", sampleRate: 8000 },
-          tools,
-          callbacks: {
-            onAudio: (audio) => {
-              for (let i = 0; i < audio.length; i += MAX_AUDIO_BYTES) {
-                const payload = audio.subarray(i, i + MAX_AUDIO_BYTES).toString("base64");
-                send({
-                  event: "playAudio",
-                  media: { contentType: "audio/x-mulaw", sampleRate: 8000, payload },
-                });
-              }
-            },
-            onInterrupted: () => send({ event: "clearAudio", streamId }),
-            onTurn: (turn) => {
-              if (turn.role === "user") userSpoke = true;
-            },
-            onFatal: (err) => {
-              console.error(`[call] ${callUuid}:`, err.message);
-              void finish();
-            },
-          },
-        });
-        session.start();
-        break;
-      }
-      case "media":
-        if (msg.media?.payload) session?.sendAudio(Buffer.from(msg.media.payload, "base64"));
-        break;
-      case "playedStream":
-        if (msg.name === GOODBYE) onGoodbyePlayed();
-        break;
-      case "stop":
-        void onCallerGone();
-        break;
-    }
-  });
-
-  ws.on("close", () => void onCallerGone());
-  ws.on("error", (err) => console.error("[call] Stream error:", err.message));
+  line.onGone = () => void onCallerGone();
+  line.onAudio = (audio) => session.sendAudio(audio);
+  if (line.gone) return void onCallerGone();
+  session.start();
+  guard.start();
+  // An outbound call was marked when the phone was picked up.
+  if (!outbound) {
+    markAnswered(callId, callUuid, { handledBy: "ai", userId: null }).catch((err) => console.error("[call]", err));
+  }
 }

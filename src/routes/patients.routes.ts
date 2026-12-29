@@ -1,111 +1,262 @@
-import { Router, Request, Response, NextFunction, RequestHandler } from "express";
+import { PatientStatus, Prisma, Relation } from "@prisma/client";
+import { Router } from "express";
+import { z } from "zod";
+import { callPatientNow } from "../lib/dialer.js";
+import { HttpError, ok, okPage, paging, route } from "../lib/http.js";
+import { createPatient, patientInclude, showPatient, summaryInclude, updatePatient } from "../lib/patients.js";
+import { need, patientScope, SessionUser } from "../lib/permissions.js";
 import { prisma } from "../lib/prisma.js";
-import { normalizePhone } from "../lib/phone.js";
+import { clientSearch, phoneField } from "./clients.routes.js";
 
 export const patientsRouter = Router();
 
-/** Sends a failed query to Express: an unhandled one would stop the server and its calls. */
-const route =
-  (handler: (req: Request, res: Response) => Promise<unknown>): RequestHandler =>
-  (req: Request, res: Response, next: NextFunction) =>
-    handler(req, res).catch(next);
+const dateTime = z.iso.datetime({ offset: true }).transform((s) => new Date(s));
+const assignedTo = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("ai") }),
+  z.object({ type: z.literal("member"), id: z.string() }),
+]);
 
-const TREATMENTS = ["cardiology", "general_physician", "orthopedics", "gynecology", "child_birth"];
-const TYPES = ["regular", "emergency"];
-
-// =========================================================
-// POST /api/patients
-// Body: { name, phone, treatment?, type?, nextDate?, doctor? }
-// =========================================================
-patientsRouter.post("/", async (req: Request, res: Response) => {
-  try {
-    const { name, phone, treatment, type, nextDate, doctor } = req.body ?? {};
-    if (!name || !phone) {
-      return res.status(400).json({ success: false, error: "`name` and `phone` are required" });
-    }
-
-    const patient = await prisma.patient.create({
-      data: {
-        name,
-        phone: normalizePhone(String(phone)),
-        treatment: treatment && TREATMENTS.includes(treatment) ? treatment : undefined,
-        type: type && TYPES.includes(type) ? type : undefined,
-        nextDate: nextDate ? new Date(nextDate) : null,
-        doctor: doctor ?? null,
-      },
-    });
-
-    return res.status(201).json({ success: true, data: patient });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    console.error("[POST /api/patients]", message);
-    return res.status(500).json({ success: false, error: message });
-  }
+const fields = z.strictObject({
+  name: z.string().trim().min(1).max(100),
+  relation: z.enum(Relation),
+  age: z.number().int().min(0).max(130).nullable(),
+  weight: z.number().min(0).max(500).nullable(),
+  problem: z.string().trim().max(2000).nullable(),
+  emergencyCase: z.boolean(),
+  status: z.enum(PatientStatus),
+  nextDate: dateTime.nullable(),
+  assignedDoctorId: z.string().nullable(),
+  assignedTo,
 });
 
-// =========================================================
-// GET /api/patients?treatment=&type=&phone=
-// =========================================================
-patientsRouter.get("/", route(async (req, res) => {
-  const { treatment, type, phone } = req.query as Record<string, string | undefined>;
+const createSchema = fields.partial().required({ name: true }).extend({
+  /** An existing client, or a phone number (which finds or creates one). */
+  clientId: z.string().optional(),
+  phone: phoneField.optional(),
+  clientName: z.string().trim().min(1).max(100).optional(),
+});
 
-  const patients = await prisma.patient.findMany({
-    where: {
-      ...(treatment && TREATMENTS.includes(treatment) ? { treatment: treatment as any } : {}),
-      ...(type && TYPES.includes(type) ? { type: type as any } : {}),
-      ...(phone ? { phone: { contains: phone.replace(/\D/g, "").slice(-10) } } : {}),
-    },
-    orderBy: { createdAt: "desc" },
-    take: 100,
+function assignee(user: SessionUser, to: z.infer<typeof assignedTo>): string | null {
+  const id = to.type === "ai" ? null : to.id;
+  if (id !== user.id && !user.permissions.has("patients.assign")) {
+    throw new HttpError(403, "You don't have permission: patients.assign");
+  }
+  return id;
+}
+
+async function findPatient(user: SessionUser, id: string) {
+  const patient = await prisma.patient.findFirst({
+    where: { AND: [{ id }, patientScope(user)] },
+    include: patientInclude,
   });
+  if (!patient) throw new HttpError(404, "Patient not found");
+  return patient;
+}
 
-  res.status(200).json({ success: true, data: patients });
-}));
+const listSchema = z.object({
+  q: z.string().trim().max(100).optional(),
+  clientId: z.string().optional(),
+  status: z.enum(PatientStatus).optional(),
+  /** "ai", "me" or a team member's id */
+  assignedTo: z.string().optional(),
+  doctorId: z.string().optional(),
+  emergencyCase: z.enum(["true", "false"]).optional(),
+  /** Next visit between these times */
+  nextFrom: dateTime.optional(),
+  nextTo: dateTime.optional(),
+  sort: z.enum(["recent", "nextDate"]).default("recent"),
+});
 
-// =========================================================
-// GET /api/patients/:id
-// =========================================================
-patientsRouter.get("/:id", route(async (req, res) => {
-  const patient = await prisma.patient.findUnique({ where: { id: req.params.id } });
-  if (!patient) return res.status(404).json({ success: false, error: "Patient not found" });
-  res.status(200).json({ success: true, data: patient });
-}));
+patientsRouter.get(
+  "/",
+  need("patients.view"),
+  route(async (req, res) => {
+    const page = paging(req);
+    const f = listSchema.parse(req.query);
+    const where: Prisma.PatientWhereInput = {
+      AND: [
+        patientScope(req.user),
+        f.q ? { OR: [{ name: { contains: f.q, mode: "insensitive" } }, { client: clientSearch(f.q) }] } : {},
+        {
+          clientId: f.clientId,
+          status: f.status,
+          assignedDoctorId: f.doctorId,
+          ...(f.assignedTo
+            ? { assignedUserId: f.assignedTo === "ai" ? null : f.assignedTo === "me" ? req.user.id : f.assignedTo }
+            : {}),
+          ...(f.emergencyCase ? { emergencyCase: f.emergencyCase === "true" } : {}),
+          ...(f.nextFrom || f.nextTo ? { nextDate: { gte: f.nextFrom, lt: f.nextTo } } : {}),
+        },
+      ],
+    };
+    const [patients, total] = await Promise.all([
+      prisma.patient.findMany({
+        where,
+        include: patientInclude,
+        orderBy: f.sort === "nextDate" ? { nextDate: { sort: "asc", nulls: "last" } } : { updatedAt: "desc" },
+        skip: page.skip,
+        take: page.take,
+      }),
+      prisma.patient.count({ where }),
+    ]);
+    okPage(res, patients.map(showPatient), total, page);
+  }),
+);
 
-// =========================================================
-// PATCH /api/patients/:id
-// =========================================================
-patientsRouter.patch("/:id", async (req: Request, res: Response) => {
-  try {
-    const { name, phone, treatment, type, nextDate, doctor } = req.body ?? {};
-
-    const patient = await prisma.patient.update({
-      where: { id: req.params.id },
-      data: {
-        ...(name !== undefined ? { name } : {}),
-        ...(phone !== undefined ? { phone: normalizePhone(String(phone)) } : {}),
-        ...(treatment && TREATMENTS.includes(treatment) ? { treatment: treatment as any } : {}),
-        ...(type && TYPES.includes(type) ? { type: type as any } : {}),
-        ...(nextDate !== undefined ? { nextDate: nextDate ? new Date(nextDate) : null } : {}),
-        ...(doctor !== undefined ? { doctor } : {}),
-      },
+patientsRouter.post(
+  "/",
+  need("patients.create"),
+  route(async (req, res) => {
+    const { clientId, phone, clientName, assignedTo: to, ...data } = createSchema.parse(req.body);
+    if (Boolean(clientId) === Boolean(phone)) throw new HttpError(400, "Send either clientId or phone");
+    // Someone who only sees their own patients keeps the ones they add.
+    const seesAll = req.user.permissions.has("patients.view_all");
+    const assignedUserId = to ? assignee(req.user, to) : seesAll ? null : req.user.id;
+    const patient = await createPatient(clientId ? { clientId } : { phone: phone!, clientName }, {
+      ...data,
+      assignedUserId,
     });
+    ok(res, showPatient(patient), 201);
+  }),
+);
 
-    res.status(200).json({ success: true, data: patient });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    res.status(500).json({ success: false, error: message });
-  }
+patientsRouter.get(
+  "/:id",
+  need("patients.view"),
+  route(async (req, res) => {
+    const patient = await findPatient(req.user, req.params.id);
+    const summary = await prisma.summary.findMany({
+      where: { patientId: patient.id },
+      include: summaryInclude,
+      orderBy: { dateTime: "desc" },
+    });
+    ok(res, { ...showPatient(patient), summary });
+  }),
+);
+
+patientsRouter.patch(
+  "/:id",
+  need("patients.update"),
+  route(async (req, res) => {
+    const { assignedTo: to, ...data } = fields.partial().parse(req.body);
+    const patient = await findPatient(req.user, req.params.id);
+    const assignedUserId = to ? (to.type === "ai" ? null : to.id) : undefined;
+    const reassigned = assignedUserId !== undefined && assignedUserId !== patient.assignedUserId;
+    if (reassigned && !req.user.permissions.has("patients.assign")) {
+      throw new HttpError(403, "You don't have permission: patients.assign");
+    }
+    ok(res, showPatient(await updatePatient(patient.id, { ...data, ...(reassigned ? { assignedUserId } : {}) })));
+  }),
+);
+
+patientsRouter.delete(
+  "/:id",
+  need("patients.delete"),
+  route(async (req, res) => {
+    const patient = await findPatient(req.user, req.params.id);
+    await prisma.patient.delete({ where: { id: patient.id } });
+    ok(res, null);
+  }),
+);
+
+// Body: { "type": "ai" } or { "type": "member", "id": "…" }
+patientsRouter.post(
+  "/:id/assign",
+  need("patients.assign"),
+  route(async (req, res) => {
+    const patient = await findPatient(req.user, req.params.id);
+    const to = assignedTo.parse(req.body);
+    ok(res, showPatient(await updatePatient(patient.id, { assignedUserId: to.type === "ai" ? null : to.id })));
+  }),
+);
+
+/** "Call now": the AI calls this patient's client straight away. */
+patientsRouter.post(
+  "/:id/call",
+  need("patients.view", "calls.make"),
+  route(async (req, res) => {
+    const patient = await findPatient(req.user, req.params.id);
+    ok(res, { callId: await callPatientNow(patient.id) }, 202);
+  }),
+);
+
+// ── Summaries ─────────────────────────────────────────────────────────────
+
+const summaryFields = z.strictObject({
+  title: z.string().trim().min(1).max(200),
+  details: z.string().trim().min(1).max(10000),
+  dateTime,
+  /** Also becomes the patient's status. */
+  status: z.enum(PatientStatus),
 });
 
-// =========================================================
-// DELETE /api/patients/:id
-// =========================================================
-patientsRouter.delete("/:id", async (req: Request, res: Response) => {
-  try {
-    await prisma.patient.delete({ where: { id: req.params.id } });
-    res.status(200).json({ success: true });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    res.status(500).json({ success: false, error: message });
-  }
-});
+patientsRouter.get(
+  "/:id/summaries",
+  need("patients.view"),
+  route(async (req, res) => {
+    const page = paging(req);
+    const patient = await findPatient(req.user, req.params.id);
+    const where = { patientId: patient.id };
+    const [summaries, total] = await Promise.all([
+      prisma.summary.findMany({
+        where,
+        include: summaryInclude,
+        orderBy: { dateTime: "desc" },
+        skip: page.skip,
+        take: page.take,
+      }),
+      prisma.summary.count({ where }),
+    ]);
+    okPage(res, summaries, total, page);
+  }),
+);
+
+patientsRouter.post(
+  "/:id/summaries",
+  need("patients.update"),
+  route(async (req, res) => {
+    const input = summaryFields.partial({ dateTime: true, status: true }).parse(req.body);
+    const patient = await findPatient(req.user, req.params.id);
+    if (input.status && input.status !== patient.status) await updatePatient(patient.id, { status: input.status });
+    const summary = await prisma.summary.create({
+      data: {
+        ...input,
+        status: input.status ?? patient.status,
+        source: "manual",
+        clientId: patient.clientId,
+        patientId: patient.id,
+        createdById: req.user.id,
+      },
+      include: summaryInclude,
+    });
+    ok(res, summary, 201);
+  }),
+);
+
+const findSummary = async (user: SessionUser, patientId: string, id: string) => {
+  const patient = await findPatient(user, patientId);
+  const summary = await prisma.summary.findFirst({ where: { id, patientId: patient.id } });
+  if (!summary) throw new HttpError(404, "Summary not found");
+  return summary;
+};
+
+// Corrects the text only; an old entry never changes the patient's status.
+patientsRouter.patch(
+  "/:id/summaries/:summaryId",
+  need("patients.update"),
+  route(async (req, res) => {
+    const data = summaryFields.partial().parse(req.body);
+    const summary = await findSummary(req.user, req.params.id, req.params.summaryId);
+    ok(res, await prisma.summary.update({ where: { id: summary.id }, data, include: summaryInclude }));
+  }),
+);
+
+patientsRouter.delete(
+  "/:id/summaries/:summaryId",
+  need("patients.delete"),
+  route(async (req, res) => {
+    const summary = await findSummary(req.user, req.params.id, req.params.summaryId);
+    await prisma.summary.delete({ where: { id: summary.id } });
+    ok(res, null);
+  }),
+);

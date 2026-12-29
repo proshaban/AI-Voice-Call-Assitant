@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+import WebSocket from "ws";
+import {
+  api, base, good, member, PhoneCall, plivo, prisma, quiet, sarvam, sleep, spoken, until, useServer, webhook,
+} from "./harness.js";
+
+useServer({ setup: true });
+beforeEach(() => {
+  sarvam.reset();
+  plivo.placed = [];
+});
+
+const PERMISSIONS = ["calls.view", "calls.make", "clients.view", "patients.view"];
+const OPEN = [0, 1, 2, 3, 4, 5, 6].map(() => ({ open: true, start: "00:00", end: "23:59" }));
+
+/** A team member's open portal. */
+class Portal {
+  events: any[] = [];
+  pcm = 0;
+  ws!: WebSocket;
+  static async open(token: string) {
+    const portal = new Portal();
+    const ticket = await good("POST", "/api/calls/agent-ticket", {}, token);
+    portal.ws = new WebSocket(`${base.replace("http", "ws")}/api/calls/agent?token=${ticket.token}`);
+    portal.ws.on("message", (raw, binary) => {
+      if (binary) portal.pcm += (raw as Buffer).length;
+      else portal.events.push(JSON.parse(raw.toString()));
+    });
+    await portal.got("ready");
+    return portal;
+  }
+  got(type: string, callId?: string) {
+    return until(`portal: ${type}`, () => this.events.find((e) => e.type === type && (!callId || e.callId === callId)), 8000);
+  }
+  send(m: object) {
+    this.ws.send(JSON.stringify(m));
+  }
+  async close() {
+    this.ws.close();
+    await new Promise((r) => this.ws.once("close", r));
+    await quiet();
+  }
+}
+
+/** Sound goes both ways between the phone and this portal. */
+async function talk(call: PhoneCall, portal: Portal) {
+  const before = portal.pcm;
+  call.say(Buffer.alloc(160, 0x80));
+  await until("the caller in the browser", () => portal.pcm - before === 320);
+  const played = call.count("playAudio");
+  portal.ws.send(Buffer.alloc(320));
+  await until("the member on the phone", () => call.count("playAudio") > played);
+  const audio = call.events.filter((e) => e.event === "playAudio").at(-1).media;
+  assert.equal(audio.contentType, "audio/x-mulaw");
+  assert.deepEqual(Buffer.from(audio.payload, "base64"), Buffer.alloc(160, 0xff)); // silence in mulaw
+}
+
+let asha: Awaited<ReturnType<typeof member>>;
+let bala: Awaited<ReturnType<typeof member>>;
+let mine: any;
+let theirs: any;
+
+test("member call: only with permission, and only own patients", async () => {
+  asha = await member("Asha", PERMISSIONS);
+  bala = await member("Bala", PERMISSIONS);
+  const viewer = await member("Watcher", ["calls.view"]);
+  mine = await good("POST", "/api/patients", { phone: "9822200001", name: "Lata", assignedTo: { type: "member", id: asha.id } });
+  theirs = await good("POST", "/api/patients", { phone: "9822200002", name: "Mohan", assignedTo: { type: "member", id: bala.id } });
+  assert.equal((await api("POST", "/api/calls/agent-ticket", {}, viewer.token)).status, 403);
+  const portal = await Portal.open(asha.token);
+  portal.send({ type: "dial", patientId: theirs.id });
+  assert.match((await portal.got("error")).message, /not found/);
+  assert.equal(plivo.placed.length, 0);
+  await portal.close();
+});
+
+test("member call: talks to a patient in the browser, survives a lost connection, and is summarised", async () => {
+  let portal = await Portal.open(asha.token);
+  portal.send({ type: "dial", patientId: mine.id });
+  const { callId } = await portal.got("dialling");
+  const placed = await until("the call", () => plivo.placed[0]);
+  assert.equal(placed.to, "919822200001");
+  const call = await PhoneCall.pickUp("mem-1", placed.answer_url);
+  await portal.got("connected", callId);
+  await talk(call, portal);
+
+  portal.send({ type: "dial", patientId: mine.id });
+  assert.match((await portal.got("error")).message, /already on a call/);
+
+  await portal.close();
+  portal = await Portal.open(asha.token);
+  assert.equal((await portal.got("connected", callId)).resumed, true);
+  await talk(call, portal);
+
+  portal.send({ type: "hangup", callId });
+  const row = await call.ended();
+  await portal.got("ended", callId);
+  assert.deepEqual(
+    [row.type, row.status, row.handledBy, row.userId, row.patientId],
+    ["outbound_new", "normal_hangup", "member", asha.id, mine.id],
+  );
+  assert.ok(plivo.hangups.includes("mem-1"));
+  assert.equal(sarvam.stt.length, 0, "the AI is not on this call");
+
+  const { callback } = plivo.recorded.find((r) => r.uuid === "mem-1")!;
+  await webhook(callback.replace(/^https:\/\/[^/]+/, ""), { record_url: `${plivo.url}/recordings/call.mp3` });
+  await until("summary", async () => (await good("GET", `/api/calls/${callId}`, undefined, asha.token)).summary, 10_000);
+  assert.equal((await api("GET", `/api/calls/${callId}`, undefined, bala.token)).status, 404);
+  await portal.close();
+});
+
+test("member call: given up before the phone is answered", async () => {
+  const portal = await Portal.open(asha.token);
+  portal.send({ type: "dial", patientId: mine.id });
+  const { callId } = await portal.got("dialling");
+  await until("the call", () => plivo.placed[0]);
+  await quiet();
+  portal.send({ type: "hangup", callId });
+  const row = await until("closed", () => prisma.call.findFirst({ where: { id: callId, endedAt: { not: null } } }));
+  assert.deepEqual([row.status, row.summaryState], ["no_answer", "skipped"]);
+  assert.ok(plivo.hangups.some((h) => h.startsWith("req-")));
+  const late = await webhook(plivo.placed[0].answer_url.replace(/^https:\/\/[^/]+/, ""), { CallUUID: "mem-late" });
+  assert.match(await late.text(), /<Hangup\/>/);
+
+  // And the other way round: nobody picks up
+  portal.events = [];
+  portal.send({ type: "dial", patientId: mine.id });
+  const second = (await portal.got("dialling")).callId;
+  await until("the call", () => plivo.placed[1]);
+  await webhook(plivo.placed[1].hangup_url.replace(/^https:\/\/[^/]+/, ""), { CallUUID: "mem-na", HangupCauseName: "Busy" });
+  assert.equal((await portal.got("ended", second)).reason, "no_answer");
+  await portal.close();
+});
+
+test("inbound: with the switch off the AI answers at once, even with the member online", async () => {
+  const portal = await Portal.open(asha.token);
+  const call = await PhoneCall.dial("ring-0", "919822200001");
+  await until("the AI", () => spoken().length > 0);
+  assert.ok(!portal.events.some((e) => e.type === "ringing"));
+  call.ws.close();
+  await call.ended();
+  await portal.close();
+});
+
+test("inbound: rings the responsible members, the first to accept gets the call", async () => {
+  await good("PATCH", "/api/settings/calls", { ringMemberFirst: true, memberRingSeconds: 5, businessHours: OPEN });
+  await good("POST", "/api/patients", { phone: "9822200001", name: "Lata's father", relation: "parent", assignedTo: { type: "member", id: bala.id } });
+  const [a, b] = [await Portal.open(asha.token), await Portal.open(bala.token)];
+  const call = await PhoneCall.dial("ring-1", "919822200001");
+  const ringing = await a.got("ringing");
+  await b.got("ringing", ringing.callId);
+  assert.equal(ringing.client.phone, "9822200001");
+  await until("ring tone", () => call.count("playAudio") > 0);
+  b.send({ type: "accept", callId: ringing.callId });
+  await b.got("connected", ringing.callId);
+  await a.got("taken", ringing.callId);
+  await talk(call, b);
+  a.send({ type: "accept", callId: ringing.callId });
+  assert.equal((await a.got("ended", ringing.callId)).reason, "taken");
+  a.send({ type: "hangup", callId: ringing.callId }); // not theirs
+  await quiet();
+  assert.ok(!plivo.hangups.includes("ring-1"));
+  call.ws.close();
+  const row = await call.ended();
+  assert.deepEqual([row.status, row.handledBy, row.userId], ["normal_hangup", "member", bala.id]);
+  assert.equal(sarvam.stt.length, 0);
+  await b.got("ended", ringing.callId);
+  await Promise.all([a.close(), b.close()]);
+});
+
+test("inbound: declined or not answered, the AI takes over on the same line", async () => {
+  const portal = await Portal.open(asha.token);
+  const declined = await PhoneCall.dial("ring-2", "919822200001");
+  const first = await portal.got("ringing");
+  portal.send({ type: "decline", callId: first.callId });
+  await until("the AI after a decline", () => spoken().length > 0);
+  assert.ok(declined.count("clearAudio") > 0, "the ring tone stops");
+  declined.ws.close();
+  assert.equal((await declined.ended()).handledBy, "ai");
+
+  sarvam.reset();
+  portal.events = [];
+  const ignored = await PhoneCall.dial("ring-3", "919822200001");
+  const second = await portal.got("ringing");
+  await sleep(1000);
+  assert.equal(sarvam.chats.length, 0, "still ringing");
+  await until("the AI after the time is up", () => spoken().length > 0, 8000);
+  assert.equal((await portal.got("ended", second.callId)).reason, "missed");
+  ignored.ws.close();
+  assert.equal((await ignored.ended()).handledBy, "ai");
+  await portal.close();
+});
+
+test("inbound: hanging up while it rings is a missed call", async () => {
+  const portal = await Portal.open(asha.token);
+  const call = await PhoneCall.dial("ring-4", "919822200001");
+  const { callId } = await portal.got("ringing");
+  call.ws.close();
+  assert.equal((await call.ended()).status, "missed");
+  await portal.got("ended", callId);
+  assert.equal(sarvam.stt.length, 0);
+  await portal.close();
+});
+
+test("inbound: nobody online or the clinic closed, the AI answers at once", async () => {
+  const offline = await PhoneCall.dial("ring-5", "919822200001");
+  await until("the AI", () => spoken().length > 0);
+  offline.ws.close();
+  await offline.ended();
+  sarvam.reset();
+  await good("PATCH", "/api/settings/calls", { businessHours: OPEN.map((d) => ({ ...d, open: false })) });
+  const portal = await Portal.open(asha.token);
+  const closed = await PhoneCall.dial("ring-6", "919822200001");
+  await until("the AI", () => spoken().length > 0);
+  assert.ok(!portal.events.some((e) => e.type === "ringing"));
+  closed.ws.close();
+  await closed.ended();
+  await portal.close();
+});
