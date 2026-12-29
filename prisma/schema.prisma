@@ -218,39 +218,39 @@ enum SummaryState {
 }
 
 model Call {
-  id              String       @id @default(uuid())
+  id              String        @id @default(uuid())
   type            CallType
-  status          CallStatus   @default(ringing)
-  handledBy       CallHandler  @default(ai) @map("handled_by")
-  userId          String?      @map("user_id")
-  user            User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
-  clientId        String?      @map("client_id")
-  client          Client?      @relation(fields: [clientId], references: [id], onDelete: Cascade)
-  patientId       String?      @map("patient_id")
-  patient         Patient?     @relation(fields: [patientId], references: [id], onDelete: SetNull)
-  phoneNumberId   String?      @map("phone_number_id")
-  phoneNumber     PhoneNumber? @relation(fields: [phoneNumberId], references: [id], onDelete: SetNull)
+  status          CallStatus    @default(ringing)
+  handledBy       CallHandler   @default(ai) @map("handled_by")
+  userId          String?       @map("user_id")
+  user            User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  clientId        String?       @map("client_id")
+  client          Client?       @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  patientId       String?       @map("patient_id")
+  patient         Patient?      @relation(fields: [patientId], references: [id], onDelete: SetNull)
+  phoneNumberId   String?       @map("phone_number_id")
+  phoneNumber     PhoneNumber?  @relation(fields: [phoneNumberId], references: [id], onDelete: SetNull)
   from            String
   to              String
   // 0 = first try
-  retryCount      Int          @default(0) @map("retry_count")
+  retryCount      Int           @default(0) @map("retry_count")
   quality         CallQuality?
-  qualityReason   String?      @map("quality_reason")
-  callerName      String?      @map("caller_name")
+  qualityReason   String?       @map("quality_reason")
+  callerName      String?       @map("caller_name")
   purpose         String?
   // [{ role: "agent" | "caller", text }]. Null = never captured, [] = nobody spoke.
   transcript      Json?
-  recordingUrl    String?      @map("recording_url")
-  plivoUuid       String?      @unique @map("plivo_uuid")
-  hangupCause     String?      @map("hangup_cause")
-  startedAt       DateTime     @default(now()) @map("started_at")
-  answeredAt      DateTime?    @map("answered_at")
-  endedAt         DateTime?    @map("ended_at")
-  durationSeconds Int?         @map("duration_seconds")
+  recordingUrl    String?       @map("recording_url")
+  plivoUuid       String?       @unique @map("plivo_uuid")
+  hangupCause     String?       @map("hangup_cause")
+  startedAt       DateTime      @default(now()) @map("started_at")
+  answeredAt      DateTime?     @map("answered_at")
+  endedAt         DateTime?     @map("ended_at")
+  durationSeconds Int?          @map("duration_seconds")
   // Null until the call has ended.
   summaryState    SummaryState? @map("summary_state")
-  summaryAttempts Int          @default(0) @map("summary_attempts")
-  summaryAt       DateTime?    @map("summary_at")
+  summaryAttempts Int           @default(0) @map("summary_attempts")
+  summaryAt       DateTime?     @map("summary_at")
   summary         Summary?
 
   @@index([clientId, startedAt])
@@ -273,11 +273,41 @@ model AppSetting {
   @@map("cm_app_settings")
 }
 
-// Shared Sarvam settings (one row, id = 1).
-// The JSON is validated by src/lib/sarvam/settings.ts before it is saved.
+// Shared Sarvam settings (one row, id = 1). Change them through the settings API:
+// it checks the values (src/lib/sarvam/settings.ts), and an invalid row is ignored.
 model SarvamConfig {
-  id        Int      @id @default(1)
-  settings  Json
+  id Int @id @default(1)
+
+  // Listening (speech-to-text)
+  sttModel               String   @default("saaras:v4") @map("stt_model")
+  sttLanguageCode        String   @default("hi-IN") @map("stt_language_code")
+  sttMode                String   @default("codemix") @map("stt_mode")
+  sttStreamType          String   @default("balanced") @map("stt_stream_type")
+  sttThreshold           Float    @default(0.3) @map("stt_threshold")
+  sttPrefixPaddingMs     Int      @default(300) @map("stt_prefix_padding_ms")
+  sttSilenceDurationMs   Int      @default(600) @map("stt_silence_duration_ms")
+  sttMinSpeechDurationMs Int      @default(250) @map("stt_min_speech_duration_ms")
+  sttKeyterms            String[] @default([]) @map("stt_keyterms")
+  sttPrompt              String   @default("") @map("stt_prompt")
+
+  // Thinking (chat model)
+  llmModel           String @default("sarvam-105b") @map("llm_model")
+  llmTemperature     Float  @default(0.3) @map("llm_temperature")
+  llmMaxTokens       Int    @default(512) @map("llm_max_tokens")
+  llmReasoningEffort String @default("off") @map("llm_reasoning_effort")
+
+  // Speaking (text-to-speech): speaker is the voice
+  ttsModel               String  @default("bulbul:v4-flash") @map("tts_model")
+  ttsSpeaker             String  @default("tarun_hi_sales") @map("tts_speaker")
+  ttsLanguageCode        String  @default("hi-IN") @map("tts_language_code")
+  ttsPace                Float   @default(1.1) @map("tts_pace")
+  ttsPitch               Float   @default(0) @map("tts_pitch")
+  ttsLoudness            Float   @default(1) @map("tts_loudness")
+  ttsTemperature         Float   @default(0.6) @map("tts_temperature")
+  ttsMinBufferSize       Int     @default(30) @map("tts_min_buffer_size")
+  ttsMaxChunkLength      Int     @default(150) @map("tts_max_chunk_length")
+  ttsEnablePreprocessing Boolean @default(true) @map("tts_enable_preprocessing")
+
   updatedAt DateTime @updatedAt @map("updated_at")
 
   @@map("cm_sarvam_config")

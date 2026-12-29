@@ -1,3 +1,4 @@
+import type { SarvamConfig } from "@prisma/client";
 import { prisma } from "../prisma.js";
 import { applyPatch, DEFAULT_SETTINGS, SarvamSettings } from "./settings.js";
 
@@ -7,12 +8,30 @@ export const sarvamHttpBase = () =>
   (process.env.SARVAM_API_BASE || "https://api.sarvam.ai").replace(/\/$/, "");
 export const sarvamWsBase = () => sarvamHttpBase().replace(/^http/, "ws");
 
+/** The table has one column per setting: stt.model is sttModel. */
+const column = (section: string, key: string) => section + key[0].toUpperCase() + key.slice(1);
+const sections = Object.entries(DEFAULT_SETTINGS) as [string, object][];
+
+const fromRow = (row: SarvamConfig) =>
+  Object.fromEntries(
+    sections.map(([section, fields]) => [
+      section,
+      Object.fromEntries(Object.keys(fields).map((key) => [key, row[column(section, key) as keyof SarvamConfig]])),
+    ]),
+  );
+
+const toRow = (settings: SarvamSettings) =>
+  Object.fromEntries(
+    (Object.entries(settings) as [string, object][]).flatMap(([section, fields]) =>
+      Object.entries(fields).map(([key, value]) => [column(section, key), value]),
+    ),
+  );
+
 export async function getSharedSettings(): Promise<SarvamSettings> {
   const row = await prisma.sarvamConfig.findUnique({ where: { id: 1 } });
   if (!row) return DEFAULT_SETTINGS;
   try {
-    // On top of the defaults, so rows saved before a new setting existed still load.
-    return applyPatch(DEFAULT_SETTINGS, row.settings);
+    return applyPatch(DEFAULT_SETTINGS, fromRow(row));
   } catch (err) {
     console.error("[config] Saved Sarvam settings are invalid, using defaults:", (err as Error).message);
     return DEFAULT_SETTINGS;
@@ -22,8 +41,8 @@ export async function getSharedSettings(): Promise<SarvamSettings> {
 export async function saveSharedSettings(settings: SarvamSettings): Promise<void> {
   await prisma.sarvamConfig.upsert({
     where: { id: 1 },
-    create: { id: 1, settings },
-    update: { settings },
+    create: { id: 1, ...toRow(settings) },
+    update: toRow(settings),
   });
 }
 
