@@ -1,120 +1,91 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import { prisma } from "../lib/prisma.js";
 import { normalizePhone } from "../lib/phone.js";
-import { setCallContext, linkCallId } from "../lib/callRegistry.js";
+import { registerCall } from "../lib/callRegistry.js";
 import { buildInboundPrompt } from "../lib/prompt.js";
-import { buildVobizAnswerXml, buildVobizHangupXml, handleVobizHangup } from "../lib/vobiz.js";
-import { buildTwilioVoiceTwiml } from "../lib/twilio.js";
+import {
+  buildAnswerXml,
+  buildHangupXml,
+  getPlivoCreds,
+  isValidPlivoPost,
+  publicBaseUrl,
+} from "../lib/plivo.js";
+import { getSecret } from "../lib/secrets.js";
+import { getSettingsForNumber } from "../lib/sarvam/config.js";
 
 export const callsRouter = Router();
 
-// =========================================================
-// VOBIZ WEBHOOKS (default provider) — inbound only
-// =========================================================
+/** Only requests signed by our own Plivo account get through. */
+async function requirePlivoSignature(req: Request, res: Response, next: NextFunction) {
+  try {
+    const creds = await getPlivoCreds();
+    if (!creds) {
+      console.error("[plivo] Webhook refused: Plivo keys are not set in the admin API");
+      return res.status(503).send("Plivo is not configured");
+    }
+    const valid = isValidPlivoPost(
+      publicBaseUrl() + req.originalUrl,
+      req.body ?? {},
+      { signature: req.get("X-Plivo-Signature-V3"), nonce: req.get("X-Plivo-Signature-V3-Nonce") },
+      creds.authToken,
+    );
+    if (!valid) {
+      console.error("[plivo] Webhook refused: wrong signature (check PUBLIC_BASE_URL and the Auth Token)");
+      return res.status(403).send("Invalid signature");
+    }
+    next();
+  } catch (err) {
+    console.error("[plivo] Webhook check failed:", (err as Error).message);
+    res.status(500).send("Error");
+  }
+}
 
-// Answer webhook for INBOUND calls (set as answer_url on the Vobiz number).
-// Looks the caller up (or creates a patient) while ringing, then returns
-// Stream XML connecting the call audio to our WebSocket.
-callsRouter.post("/vobiz/inbound", async (req: Request, res: Response) => {
-  const rawPhone = req.body?.From || req.body?.from || "unknown";
-  const callUuid =
-    req.body?.CallUUID || req.body?.call_uuid || req.body?.RequestUUID || "unknown";
-  console.log(`[vobiz] inbound — from: ${rawPhone} uuid: ${callUuid}`);
-
+// Answer URL of the Plivo application that every number is attached to. The
+// number that was dialled ("To") decides the prompt and the Sarvam settings.
+callsRouter.post("/plivo/inbound", requirePlivoSignature, async (req: Request, res: Response) => {
   res.set("Content-Type", "text/xml");
   try {
-    const phone = await prepareInboundCall(rawPhone, callUuid);
-    res.status(200).send(buildVobizAnswerXml(phone, callUuid));
+    const token = await prepareInboundCall(req.body?.From, req.body?.To, req.body?.CallUUID);
+    res.status(200).send(buildAnswerXml(token));
   } catch (err) {
-    console.error("[vobiz] inbound failed:", (err as Error).message);
-    res.status(200).send(buildVobizHangupXml());
+    console.error("[plivo] Call refused:", (err as Error).message);
+    res.status(200).send(buildHangupXml());
   }
 });
 
-// Hangup callback — just cleans up the call-id registry entry.
-callsRouter.post("/vobiz/hangup", async (req: Request, res: Response) => {
-  const callUuid =
-    req.body?.CallUUID ||
-    req.body?.call_uuid ||
-    req.body?.RequestUUID ||
-    req.body?.request_uuid;
-  const callStatus = (
-    req.body?.CallStatus ||
-    req.body?.call_status ||
-    req.body?.HangupCause ||
-    req.body?.hangup_cause ||
-    ""
-  ).toLowerCase();
-
-  if (callUuid) {
-    console.log(`[vobiz] hangup — uuid: ${callUuid} status: ${callStatus}`);
-    await handleVobizHangup(callUuid);
-  }
+callsRouter.post("/plivo/hangup", requirePlivoSignature, (req: Request, res: Response) => {
+  console.log(`[plivo] hangup — ${req.body?.CallUUID} ${req.body?.HangupCause ?? ""}`);
   res.status(204).send();
 });
 
-// =========================================================
-// TWILIO WEBHOOKS (kept for future use — CALL_PROVIDER=twilio)
-// =========================================================
+async function prepareInboundCall(from?: string, to?: string, callUuid?: string): Promise<string> {
+  if (!to || !callUuid) throw new Error("To or CallUUID is missing");
+  const dialled = normalizePhone(to);
+  const number = await prisma.phoneNumber.findUnique({ where: { number: dialled } });
+  if (!number?.active) throw new Error(`${dialled} is not an active number in the admin API`);
 
-callsRouter.post("/twilio/inbound", async (req: Request, res: Response) => {
-  const rawPhone = req.body?.From || "unknown";
-  const callSid = req.body?.CallSid || "unknown";
-  console.log(`[twilio] inbound — from: ${rawPhone} sid: ${callSid}`);
+  const sarvamApiKey = await getSecret("sarvamApiKey");
+  if (!sarvamApiKey) throw new Error("The Sarvam key is not set in the admin API");
 
-  res.set("Content-Type", "text/xml");
-  try {
-    const phone = await prepareInboundCall(rawPhone, callSid);
-    res.status(200).send(buildTwilioVoiceTwiml(phone));
-  } catch (err) {
-    console.error("[twilio] inbound failed:", (err as Error).message);
-    res
-      .status(200)
-      .send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
-  }
-});
-
-callsRouter.post("/twilio/status", (req: Request, res: Response) => {
-  console.log(`[twilio] status — sid=${req.body.CallSid} status=${req.body.CallStatus}`);
-  res.status(204).send();
-});
-
-// =========================================================
-// Shared inbound preparation: resolve (or create) the patient for the
-// caller and register the call context so the media stream picks it up.
-// =========================================================
-async function prepareInboundCall(rawPhone: string, callId: string): Promise<string> {
-  const phone = normalizePhone(rawPhone);
+  // Look the caller up by phone, or create a placeholder for a first-time caller.
+  const phone = normalizePhone(from || "unknown");
   const last10 = phone.replace(/\D/g, "").slice(-10);
-
-  let patient =
+  const known =
     last10.length === 10
       ? await prisma.patient.findFirst({
           where: { phone: { endsWith: last10 } },
           orderBy: { updatedAt: "desc" },
         })
       : null;
+  const patient =
+    known ?? (await prisma.patient.create({ data: { name: "Unknown Caller", phone } }));
 
-  const known = Boolean(patient);
-  if (!patient) {
-    patient = await prisma.patient.create({
-      data: { name: "Unknown Caller", phone },
-    });
-  }
-
-  const systemPrompt = buildInboundPrompt({
-    id: patient.id,
-    name: patient.name,
-    phone,
-    treatment: patient.treatment,
-    type: patient.type,
-    nextDate: patient.nextDate,
-    doctor: patient.doctor,
-    isKnown: known,
+  return registerCall({
+    kind: "phone",
+    callUuid,
+    patientId: patient.id,
+    systemPrompt: buildInboundPrompt({ ...patient, phone, isKnown: Boolean(known) }, number.prompt),
+    settings: await getSettingsForNumber(number.settings),
+    sarvamApiKey,
   });
-
-  setCallContext(phone, { systemPrompt, patientId: patient.id, name: patient.name });
-  linkCallId(callId, phone);
-  console.log(`[inbound] ${phone} → ${known ? `known patient ${patient.id}` : `new patient ${patient.id}`}`);
-  return phone;
 }

@@ -41,3 +41,39 @@ model Patient {
   @@index([nextDate])
   @@map("patients")
 }
+
+// Shared Sarvam settings (one row, id = 1), edited through the admin API.
+// The JSON is validated by src/lib/sarvam/settings.ts before it is saved.
+model SarvamConfig {
+  id        Int      @id @default(1)
+  settings  Json
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("sarvam_config")
+}
+
+// API credentials, encrypted with SETTINGS_ENCRYPTION_KEY (AES-256-GCM).
+model Secret {
+  name       String   @id
+  ciphertext String
+  last4      String
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@map("secrets")
+}
+
+// Every Plivo number the assistant answers. Any count of rows is fine.
+model PhoneNumber {
+  id        String   @id @default(uuid())
+  number    String   @unique
+  label     String
+  active    Boolean  @default(true)
+  // Replaces the built-in receptionist prompt for calls to this number.
+  prompt    String?
+  // Only the Sarvam settings that differ from the shared ones.
+  settings  Json?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("phone_numbers")
+}

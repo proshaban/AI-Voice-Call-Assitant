@@ -1,8 +1,14 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction, RequestHandler } from "express";
 import { prisma } from "../lib/prisma.js";
 import { normalizePhone } from "../lib/phone.js";
 
 export const patientsRouter = Router();
+
+/** Sends a failed query to Express: an unhandled one would stop the server and its calls. */
+const route =
+  (handler: (req: Request, res: Response) => Promise<unknown>): RequestHandler =>
+  (req: Request, res: Response, next: NextFunction) =>
+    handler(req, res).catch(next);
 
 const TREATMENTS = ["cardiology", "general_physician", "orthopedics", "gynecology", "child_birth"];
 const TYPES = ["regular", "emergency"];
@@ -40,7 +46,7 @@ patientsRouter.post("/", async (req: Request, res: Response) => {
 // =========================================================
 // GET /api/patients?treatment=&type=&phone=
 // =========================================================
-patientsRouter.get("/", async (req: Request, res: Response) => {
+patientsRouter.get("/", route(async (req, res) => {
   const { treatment, type, phone } = req.query as Record<string, string | undefined>;
 
   const patients = await prisma.patient.findMany({
@@ -54,16 +60,16 @@ patientsRouter.get("/", async (req: Request, res: Response) => {
   });
 
   res.status(200).json({ success: true, data: patients });
-});
+}));
 
 // =========================================================
 // GET /api/patients/:id
 // =========================================================
-patientsRouter.get("/:id", async (req: Request, res: Response) => {
+patientsRouter.get("/:id", route(async (req, res) => {
   const patient = await prisma.patient.findUnique({ where: { id: req.params.id } });
   if (!patient) return res.status(404).json({ success: false, error: "Patient not found" });
   res.status(200).json({ success: true, data: patient });
-});
+}));
 
 // =========================================================
 // PATCH /api/patients/:id

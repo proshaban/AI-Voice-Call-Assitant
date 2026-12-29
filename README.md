@@ -1,137 +1,106 @@
 # Hospital Call Assistant
 
 AI voice receptionist for **Sanjeevani Multispeciality Hospital**. It answers
-inbound patient calls over **Vobiz** (default; Twilio kept for future use),
-talks to them with **Gemini Live**, and books/reschedules checkup and
-emergency visits on a single `patients` table in **PostgreSQL**. This app is
-**inbound-only** — there is no outbound dialer; patients call the hospital.
+patient calls on any number of **Plivo** numbers, talks to callers with
+**Sarvam AI**, and books or reschedules visits on a `patients` table in
+**PostgreSQL**. Inbound calls only.
 
 ## How it works
 
-1. A patient calls the hospital's number. Vobiz/Twilio hits the inbound
-   webhook (`/api/calls/vobiz/inbound` or `/api/calls/twilio/inbound`), which
-   looks the caller up by phone (or creates a placeholder `Patient` row for a
-   first-time caller).
-2. The call audio streams over WebSocket (`/api/calls/stream`) and is
-   bridged to **Gemini Live** in real time, using the "Asha" receptionist
-   persona defined in `src/lib/prompt.ts`.
-3. The doctor duty roster (5 specialties × 2 senior doctors on a fixed
-   Mon/Wed/Fri vs. Tue/Thu/Sat checkup/emergency rotation, plus 2 junior
-   doctors covering nights and Sundays) is baked into the system prompt as
-   plain knowledge text — the model works out who's on duty from the current
-   IST weekday, there's no scheduling code.
-4. The agent uses two minimal tools:
-   - `book_appointment` — saves the agreed treatment/type/slot/doctor onto
-     the patient record (a new booking or a reschedule of the existing one)
-   - `hangup_call` — ends the call (after booking)
-5. Known callers get their existing booking (if any) in the prompt, so
-   "I want to reschedule" or "any updates on my appointment" are handled
-   naturally without asking them to repeat themselves.
-
-## Patient model
-
-| Field | Notes |
-|---|---|
-| `name`, `phone` | required |
-| `treatment` | `cardiology` \| `general_physician` \| `orthopedics` \| `gynecology` \| `child_birth` |
-| `type` | `regular` (30-min checkup slot, 10:00-20:00 IST, not Sunday) \| `emergency` (no fixed slot) |
-| `next_date` | the scheduled checkup slot; null for emergency bookings or before anything is booked |
-| `doctor` | name of the doctor assigned, picked by the agent from the roster in `src/lib/prompt.ts` |
+1. Plivo posts an incoming call to `/api/calls/plivo/inbound`. The dialled
+   number picks the prompt and settings; the caller is looked up by phone.
+2. The answer XML opens a WebSocket (`/api/calls/stream`) with a one-time token.
+3. Each call runs one Sarvam session: speech-to-text (Saaras) → chat model
+   (Sarvam 105B) → text-to-speech (Bulbul). Phone audio stays mulaw 8 kHz all
+   the way, so nothing is converted.
+4. When the caller talks over the agent, playback stops at once.
+5. The agent has two tools: `book_appointment` and `hangup_call`.
 
 ## Setup
 
+Needs Node.js 20.19 or newer and PostgreSQL.
+
 ```bash
 npm install
-cp .env.example .env   # fill in real values
-npx prisma migrate dev --name init
+cp .env.example .env      # fill in the values
+npx prisma generate
+npm run prisma:deploy     # creates the tables
 npm run dev
 ```
 
-## Testing locally (no Vobiz, no ngrok, no phone)
+## Admin API
 
-The built-in test page bridges your **browser mic ↔ Gemini Live** using the
-same prompt and tools as a real call — `book_appointment` really writes to
-the patient in Postgres, so the whole loop is testable end-to-end. Only
-`DATABASE_URL` and `GEMINI_API_KEY` need to be set.
+Log in, then send the token as `Authorization: Bearer <token>`. It lasts 12
+hours; changing the admin password signs everyone out.
 
 ```bash
-npm run dev
+BASE=http://localhost:3000
+TOKEN=$(curl -s $BASE/api/admin/login -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"..."}' | jq -r .data.token)
+
+# API keys: encrypted in the database, only the last 4 characters are ever shown
+curl -X PUT $BASE/api/admin/keys -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"sarvamApiKey":"...","plivoAuthId":"...","plivoAuthToken":"..."}'
+
+# A phone number, with an optional prompt and settings of its own
+curl $BASE/api/admin/numbers -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"number":"+918031234567","label":"Reception","settings":{"tts":{"speaker":"ritu_hi_customer"}}}'
+
+# Shared Sarvam settings: send only what changes
+curl -X PATCH $BASE/api/admin/sarvam-config -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"tts":{"pace":1.2}}'
 ```
-
-Then open **http://localhost:3000/test.html**:
-
-1. Create a test patient (optionally pick a treatment) or pick an existing one.
-2. Click **Start test call** and allow mic access — the agent greets you.
-3. Talk; end the call naturally ("bye"), and the agent saves the booking and
-   hangs up. Refresh the patient list to see the booking updated. Start
-   another session with the same patient to test the **reschedule** flow
-   (it now has a booking on file).
-
-## Going live
-
-Expose your local server publicly (Vobiz must reach it):
-
-```bash
-ngrok http 3000
-```
-
-Set `PUBLIC_BASE_URL` in `.env` to that URL. On the Vobiz number used for
-inbound, set the answer URL to `POST {PUBLIC_BASE_URL}/api/calls/vobiz/inbound`.
-
-## Creating a patient manually
-
-```bash
-curl -X POST http://localhost:3000/api/patients \
-  -H "Content-Type: application/json" \
-  -d '{"name": "Ramesh", "phone": "+919876543210", "treatment": "cardiology"}'
-```
-
-## Endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/health` | Liveness check |
-| POST | `/api/patients` | Create a patient |
-| GET | `/api/patients` | List patients (`?treatment=&type=&phone=`) |
-| GET | `/api/patients/:id` | Fetch one patient |
-| PATCH | `/api/patients/:id` | Update a patient |
-| DELETE | `/api/patients/:id` | Delete a patient |
-| POST | `/api/calls/vobiz/inbound` | Vobiz inbound answer webhook |
-| POST | `/api/calls/vobiz/hangup` | Vobiz hangup callback |
-| POST | `/api/calls/twilio/inbound` | Twilio inbound webhook (future use) |
-| POST | `/api/calls/twilio/status` | Twilio status callback (future use) |
-| WS | `/api/calls/stream` | Media stream ↔ Gemini Live bridge (both providers) |
+| POST | `/api/admin/login` | Get a token |
+| GET, PATCH | `/api/admin/sarvam-config` | Read or change the shared settings |
+| GET | `/api/admin/sarvam-config/options` | Models, voices, languages and limits, for a form |
+| GET, PUT | `/api/admin/keys` | See which keys are set, or save new ones |
+| POST | `/api/admin/keys/test` | Check the saved keys with Sarvam and Plivo |
+| GET, POST | `/api/admin/numbers` | List or add numbers |
+| PATCH, DELETE | `/api/admin/numbers/:id` | Change or remove a number |
+| POST | `/api/admin/test-call` | One-time token for a browser test call |
 
-## Project structure
+Changes apply from the next call, without a restart. A number's own settings
+win over the shared ones; send `"settings": null` to go back to the shared ones.
 
+Other endpoints: `/api/patients` (CRUD, admin login needed), `/health`.
+
+## Testing without a phone
+
+Save the Sarvam key, open **http://localhost:3000/test.html**, log in, create a
+patient and start a test call. It uses the same prompt, settings and tools as a
+phone call, so bookings really are saved.
+
+## Going live on Plivo
+
+1. Make the server public (`ngrok http 3000`) and set `PUBLIC_BASE_URL`.
+2. In the Plivo console, create one application with answer URL
+   `{PUBLIC_BASE_URL}/api/calls/plivo/inbound` and hangup URL
+   `{PUBLIC_BASE_URL}/api/calls/plivo/hangup`, both POST.
+3. Attach your numbers to that application and add each one in the admin API.
+   Calls to a number that is not added, or not active, are hung up.
+
+Webhooks without a valid Plivo signature are refused, so `PUBLIC_BASE_URL` must
+match the URL in Plivo exactly.
+
+## Tests
+
+`TEST_DATABASE_URL` must be an empty throwaway database with the migrations
+applied: the tests delete its data. Sarvam and Plivo are replaced by local fakes.
+
+```bash
+TEST_DATABASE_URL=postgresql://... npm test
 ```
-src/
-├── server.ts             ← entry point: http server + WS upgrade
-├── app.ts                ← Express app (middleware + route mounting)
-├── routes/
-│   ├── calls.routes.ts   ← Vobiz/Twilio inbound webhooks
-│   └── patients.routes.ts ← patients CRUD
-└── lib/
-    ├── prisma.ts         ← Prisma client (Postgres)
-    ├── phone.ts          ← phone normalization
-    ├── callRegistry.ts   ← bridges inbound-prep prompt → media-stream handler
-    ├── prompt.ts         ← hospital receptionist prompt + doctor duty roster
-    ├── patient-tools.ts  ← book_appointment + hangup_call tools
-    ├── vobiz.ts           ← Vobiz answer/hangup XML + REST hangup
-    ├── twilio.ts          ← Twilio (lazy, future use)
-    ├── provider.ts        ← hangup routing (Vobiz/Twilio)
-    ├── gemini.ts          ← Gemini Live session wrapper
-    ├── audio.ts            ← mulaw↔PCM conversion
-    └── callSession.ts      ← media stream ↔ Gemini bridge + finalize logic
-```
 
-## Notes before going live
+## Good to know
 
-- **Vobiz `keepCallAlive="true"`** means closing the WebSocket does NOT end
-  the call — the agent's `hangup_call` tool triggers the REST hangup.
-- **In-memory call registry** only works with a single Node process. Swap for
-  Redis if you scale out.
-- **Doctor roster is fictional/placeholder data** hardcoded in
-  `src/lib/prompt.ts` — edit the names/hospital name there directly.
-- **Gemini Live SDK surface** (`ai.live.connect`) shifts across `@google/genai`
-  versions — verify against the installed version.
+- **Reasoning is off by default.** With reasoning on and a small `maxTokens`, the
+  model returns empty replies, so the admin API asks for at least 1024 tokens then.
+- **`stt.silenceDurationMs`** is how long a pause ends the caller's turn. Lower
+  answers faster but cuts slow speakers off.
+- **Calls in progress live in memory**, so run a single Node process.
+- **The doctor roster is placeholder data** in `src/lib/prompt.ts`.
+- A number's own `prompt` replaces the hospital prompt, but the two tools stay
+  the hospital's.

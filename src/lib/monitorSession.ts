@@ -1,125 +1,75 @@
 import type WebSocket from "ws";
-import { prisma } from "./prisma.js";
-import { startLiveSession, LiveTurn, LiveSessionHandle } from "./gemini.js";
-import { buildCallTools, CallToolsState } from "./patient-tools.js";
-import { buildInboundPrompt } from "./prompt.js";
+import type { PreparedCall } from "./callRegistry.js";
+import { buildCallTools } from "./patient-tools.js";
+import { SarvamSession } from "./sarvam/session.js";
 
 /**
- * Local browser test session (ported from TSK Backend's monitor stream):
- * browser mic ↔ Gemini Live with the SAME prompt and tools as a real call —
- * no Vobiz/Twilio, no public URL needed. Audio protocol with the browser:
- *   browser → server: binary PCM16 @ 16kHz frames
- *   server → browser: binary PCM16 @ 24kHz frames + JSON events
- *     { type: "ready" | "interrupted" | "closed" | "error", ... }
- *     { type: "transcript", role: "user" | "model", text }
- * The patient's booking really is written to Postgres, so this tests the
- * full book_appointment loop end-to-end.
+ * Browser test call: the same prompt, settings and tools as a phone call, so
+ * bookings really are saved. Audio protocol:
+ *   browser → server: binary PCM16 @ 16 kHz
+ *   server → browser: binary PCM16 @ 24 kHz, plus JSON events
+ *     { type: "ready" | "transcript" | "interrupted" | "closed" | "error", ... }
  */
-export async function handleMonitorStream(
-  ws: WebSocket,
-  patientId: string,
-  knownOverride?: boolean,
-) {
-  function sendJson(obj: object) {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
-  }
-
-  const patient = await prisma.patient.findUnique({ where: { id: patientId } });
-  if (!patient) {
-    sendJson({ type: "error", message: `Patient ${patientId} not found` });
-    ws.close();
-    return;
-  }
-
-  // knownOverride lets the test page force either branch (new caller vs.
-  // returning/follow-up) regardless of whether this patient actually has a
-  // booking on file yet — useful for testing the follow-up flow on a
-  // freshly-created "first time caller" test patient.
-  const isKnown = knownOverride ?? Boolean(patient.treatment);
-
-  const systemPrompt = buildInboundPrompt({
-    id: patient.id,
-    name: patient.name,
-    phone: patient.phone,
-    treatment: patient.treatment,
-    type: patient.type,
-    nextDate: patient.nextDate,
-    doctor: patient.doctor,
-    isKnown,
-  });
-
-  let liveSession: LiveSessionHandle | null = null;
-  let toolState: CallToolsState | null = null;
-  const transcript: LiveTurn[] = [];
+export function handleMonitorStream(ws: WebSocket, call: PreparedCall) {
   let finished = false;
+  let oddByte: Buffer = Buffer.alloc(0);
 
-  // hangup_call in a test session just ends the browser session (small delay
-  // so the goodbye audio finishes streaming to the browser first).
-  function onHangupRequested() {
-    setTimeout(() => finalize(), 2000);
-  }
+  const sendJson = (message: object) => {
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
+  };
 
-  const { tools, state } = buildCallTools({ patientId, onHangupRequested });
-  toolState = state;
+  const { tools } = buildCallTools({
+    patientId: call.patientId,
+    onHangupRequested: () => {
+      void (async () => {
+        await session.allAudioSent();
+        setTimeout(finish, session.playbackLeftMs() + 500);
+      })();
+    },
+  });
 
-  try {
-    liveSession = await startLiveSession(
-      systemPrompt,
-      {
-        onAudio: (pcm24kBase64) => {
-          if (ws.readyState === ws.OPEN) ws.send(Buffer.from(pcm24kBase64, "base64"));
-        },
-        onInterrupted: () => sendJson({ type: "interrupted" }),
-        onTranscriptTurn: (turn) => {
-          transcript.push(turn);
-          sendJson({ type: "transcript", role: turn.role, text: turn.text });
-        },
-        onClose: () => finalize(),
-        onError: (err) => {
-          console.error("[monitor] Gemini Live error:", err);
-          sendJson({ type: "error", message: (err as Error)?.message ?? "Gemini error" });
-        },
+  const session = new SarvamSession({
+    apiKey: call.sarvamApiKey,
+    settings: call.settings,
+    systemPrompt: call.systemPrompt,
+    input: { encoding: "linear16", sampleRate: 16000 },
+    output: { codec: "linear16", sampleRate: 24000 },
+    tools,
+    callbacks: {
+      onAudio: (audio) => {
+        // Keep 16-bit samples whole, however Sarvam cuts its chunks.
+        const all = oddByte.length ? Buffer.concat([oddByte, audio]) : audio;
+        const even = all.length - (all.length % 2);
+        oddByte = Buffer.from(all.subarray(even));
+        if (even && ws.readyState === ws.OPEN) ws.send(all.subarray(0, even));
       },
-      tools,
-    );
-  } catch (err) {
-    console.error("[monitor] Failed to start Gemini session:", err);
-    sendJson({ type: "error", message: (err as Error).message });
-    ws.close();
-    return;
-  }
-
-  console.log(
-    `[monitor] Test session started — patient ${patientId} (${patient.phone}), scenario: ${isKnown ? "follow-up" : "new"}`,
-  );
-  sendJson({
-    type: "ready",
-    patient: { name: patient.name, phone: patient.phone },
-    scenario: isKnown ? "followup" : "new",
-  });
-  // Kick off the conversation — the agent speaks first, like on a real call.
-  liveSession.sendText("The call just connected. Begin the conversation now.");
-
-  ws.on("message", (raw, isBinary) => {
-    if (!isBinary || !liveSession) return;
-    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
-    liveSession.sendAudioChunk(buf.toString("base64"));
+      onInterrupted: () => {
+        oddByte = Buffer.alloc(0);
+        sendJson({ type: "interrupted" });
+      },
+      onTurn: (turn) => sendJson({ type: "transcript", role: turn.role, text: turn.text }),
+      onFatal: (err) => {
+        console.error("[test-call]", err.message);
+        sendJson({ type: "error", message: err.message });
+        finish();
+      },
+    },
   });
 
-  ws.on("close", () => finalize());
-
-  async function finalize() {
+  function finish() {
     if (finished) return;
     finished = true;
-
-    liveSession?.close();
+    session.close();
     sendJson({ type: "closed" });
     if (ws.readyState === ws.OPEN) ws.close();
-
-    console.log(
-      toolState?.bookingSaved
-        ? `[monitor] Test call for patient ${patientId} saved by the agent`
-        : `[monitor] Test call for patient ${patientId} ended without a booking`,
-    );
   }
+
+  ws.on("message", (raw, isBinary) => {
+    if (isBinary) session.sendAudio(Buffer.from(raw as Buffer));
+  });
+  ws.on("close", finish);
+  ws.on("error", (err) => console.error("[test-call] Stream error:", err.message));
+
+  sendJson({ type: "ready", ...call.info });
+  session.start();
 }

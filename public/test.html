@@ -22,7 +22,14 @@
 </style>
 </head>
 <body>
-<h1>🎙️ Hospital Call Assistant — Local Test (browser mic ↔ Gemini)</h1>
+<h1>🎙️ Hospital Call Assistant — Local Test (browser mic ↔ Sarvam)</h1>
+
+<fieldset id="loginBox">
+  <legend>Admin login</legend>
+  <div><label>Username</label><input id="username" autocomplete="username" /></div>
+  <div><label>Password</label><input id="password" type="password" autocomplete="current-password" /></div>
+  <button id="loginBtn" type="button">Log in</button>
+</fieldset>
 
 <fieldset>
   <legend>1. Pick or create a patient</legend>
@@ -58,6 +65,10 @@
       <option value="followup">Follow-up (returning patient, has a record)</option>
     </select>
   </div>
+  <div>
+    <label>Number</label>
+    <select id="numberSelect"><option value="">— shared settings —</option></select>
+  </div>
   <button id="startBtn" type="button">▶ Start test call</button>
   <button id="stopBtn" type="button" class="stop" disabled>■ End call</button>
   <div id="status">Idle.</div>
@@ -73,7 +84,30 @@ const scenarioSelect = document.getElementById("scenarioSelect");
 const startBtn = document.getElementById("startBtn");
 const stopBtn = document.getElementById("stopBtn");
 
+const numberSelect = document.getElementById("numberSelect");
+
 let patientsById = {};
+let adminToken = "";
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    ...options,
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+  });
+  return res.json();
+}
+
+document.getElementById("loginBtn").onclick = async () => {
+  const username = document.getElementById("username").value;
+  const password = document.getElementById("password").value;
+  const body = await api("/api/admin/login", { method: "POST", body: JSON.stringify({ username, password }) });
+  if (!body.success) { log("e", "Login failed: " + body.error); return; }
+  adminToken = body.data.token;
+  document.getElementById("loginBox").hidden = true;
+  const numbers = await api("/api/admin/numbers");
+  for (const n of numbers.data) numberSelect.add(new Option(`${n.label} — ${n.number}`, n.id));
+  await loadLeads();
+};
 
 let ws = null;
 let micCtx = null, micStream = null, micNode = null;
@@ -90,8 +124,9 @@ function setStatus(t) { statusEl.textContent = t; }
 
 // ── Patients ─────────────────────────────────────────────
 async function loadLeads() {
-  const res = await fetch("/api/patients");
-  const { data } = await res.json();
+  if (!adminToken) return;
+  const { success, data, error } = await api("/api/patients");
+  if (!success) { log("e", error); return; }
   patientsById = Object.fromEntries(data.map((p) => [p.id, p]));
   leadSelect.innerHTML = "";
   for (const p of data) {
@@ -124,12 +159,7 @@ document.getElementById("createLead").onclick = async () => {
   const name = document.getElementById("newName").value.trim() || "Test Patient";
   const phone = document.getElementById("newPhone").value.trim() || "+919999999999";
   const treatment = document.getElementById("newTreatment").value || undefined;
-  const res = await fetch("/api/patients", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, phone, treatment }),
-  });
-  const body = await res.json();
+  const body = await api("/api/patients", { method: "POST", body: JSON.stringify({ name, phone, treatment }) });
   if (!body.success) { log("e", "Create failed: " + body.error); return; }
   log("s", `Patient created: ${body.data.id}`);
   await loadLeads();
@@ -196,10 +226,14 @@ startBtn.onclick = async () => {
 
   startBtn.disabled = true;
   setStatus("Connecting…");
+  const numberId = numberSelect.value || undefined;
+  const call = await api("/api/admin/test-call", {
+    method: "POST",
+    body: JSON.stringify({ patientId, known, numberId }),
+  });
+  if (!call.success) { log("e", "Could not start: " + call.error); cleanup(); return; }
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(
-    `${proto}://${location.host}/api/calls/monitor?patientId=${encodeURIComponent(patientId)}&known=${known}`,
-  );
+  ws = new WebSocket(`${proto}://${location.host}/api/calls/monitor?token=${call.data.token}`);
   ws.binaryType = "arraybuffer";
 
   ws.onmessage = (ev) => {
@@ -244,8 +278,6 @@ function cleanup() {
   setStatus("Idle.");
   loadLeads(); // refresh booking info after the call
 }
-
-loadLeads();
 </script>
 </body>
 </html>

@@ -1,53 +1,41 @@
+import { randomBytes } from "crypto";
+import type { SarvamSettings } from "./sarvam/settings.js";
+
 /**
- * Short-lived, in-process store bridging call initiation and the media stream:
- *   1. The inbound webhook route builds the system prompt and registers it by phone.
- *   2. The provider (Vobiz/Twilio) connects the media stream, which looks the
- *      context back up by phone (Twilio customParameters / Vobiz extraHeaders)
- *      or by provider call id (Vobiz extraHeaders don't always arrive).
+ * Hands a prepared call from the HTTP request that set it up to the WebSocket
+ * that carries its audio. Each entry has a random one-time token, so calls at
+ * the same moment never mix, and nobody can open a stream without a token.
  *
  * Single Node process only — swap for Redis with a TTL if you ever scale out.
  */
 
-export type CallContext = {
-  systemPrompt: string;
+export type PreparedCall = {
+  kind: "phone" | "browser";
+  callUuid?: string;
   patientId: string;
-  name?: string;
-  createdAt: number;
+  systemPrompt: string;
+  /** Snapshot: changes in the admin panel apply from the next call. */
+  settings: SarvamSettings;
+  sarvamApiKey: string;
+  /** Shown on the browser test page. */
+  info?: Record<string, unknown>;
 };
 
-const byPhone = new Map<string, CallContext>();
-// Provider call id (Vobiz callUuid / Twilio callSid) → phone, so the stream
-// handler and the hangup webhook can resolve the lead without extraHeaders.
-const phoneByCallId = new Map<string, string>();
+const TTL_MS = 2 * 60 * 1000;
+const prepared = new Map<string, PreparedCall>();
 
-const TTL_MS = 10 * 60 * 1000;
-
-export function setCallContext(phone: string, ctx: Omit<CallContext, "createdAt">) {
-  byPhone.set(phone, { ...ctx, createdAt: Date.now() });
+export function registerCall(call: PreparedCall): string {
+  const token = randomBytes(24).toString("base64url");
+  prepared.set(token, call);
+  setTimeout(() => prepared.delete(token), TTL_MS).unref();
+  return token;
 }
 
-export function getCallContext(phone: string): CallContext | undefined {
-  const ctx = byPhone.get(phone);
-  if (!ctx) return undefined;
-  if (Date.now() - ctx.createdAt > TTL_MS) {
-    byPhone.delete(phone);
-    return undefined;
-  }
-  return ctx;
-}
-
-export function deleteCallContext(phone: string) {
-  byPhone.delete(phone);
-}
-
-export function linkCallId(callId: string, phone: string) {
-  phoneByCallId.set(callId, phone);
-}
-
-export function phoneForCallId(callId: string): string | undefined {
-  return phoneByCallId.get(callId);
-}
-
-export function unlinkCallId(callId: string) {
-  phoneByCallId.delete(callId);
+/** Returns the call once, then forgets the token. */
+export function takeCall(token: unknown, kind: PreparedCall["kind"]): PreparedCall | null {
+  if (typeof token !== "string") return null;
+  const call = prepared.get(token);
+  if (!call || call.kind !== kind) return null;
+  prepared.delete(token);
+  return call;
 }

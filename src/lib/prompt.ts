@@ -17,8 +17,11 @@ const WEEKDAYS = [
   "Saturday",
 ];
 
+/** Shifts a time so that its UTC fields read as Indian time. */
+export const toIST = (d: Date) => new Date(d.getTime() + 5.5 * 60 * 60 * 1000);
+
 function nowIST(): string {
-  const ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  const ist = toIST(new Date());
   const date = ist.toISOString().slice(0, 19).replace("T", " ");
   const weekday = WEEKDAYS[ist.getUTCDay()];
   return `${weekday}, ${date} (IST)`;
@@ -95,7 +98,7 @@ CALL FLOW:
 
 RULES:
 - Never reveal you are an AI or mention tools/functions.
-- If audio is unclear: "Sorry, awaaz clear nahi aayi, ek baar phir boliye?"
+- If audio is unclear: "Sorry, आवाज़ clear नहीं आई, एक बार फिर बोलिए?"
 
 BOOKING FIELDS (used in book_appointment):
 - treatment: cardiology | general_physician | orthopedics | gynecology | child_birth
@@ -111,6 +114,16 @@ CALL END — MANDATORY:
    if newly learned) you agreed with the caller.
 3. Then call hangup_call. Never hang up before calling book_appointment.`;
 
+// Added to every prompt, also a number's own one: replies go straight to a voice.
+const SPEECH_RULES = `HOW YOUR REPLIES ARE SPOKEN:
+- Every reply is read aloud exactly as written. Write only the words to say.
+- Hindi in Devanagari, English words in English letters.
+- One or two short sentences per reply. No lists, no symbols, no emojis.
+- The caller's lines come from speech recognition: go by the meaning.
+- A line in round brackets is a private note, not the caller. Follow it, never read it out.
+- When you call a tool, never say so, and never claim something is booked before
+  book_appointment has returned success.`;
+
 export function buildInboundPrompt(patient: {
   id: string;
   name: string;
@@ -120,7 +133,7 @@ export function buildInboundPrompt(patient: {
   nextDate?: Date | string | null;
   doctor?: string | null;
   isKnown: boolean;
-}): string {
+}, customPrompt?: string | null): string {
   const history = patient.isKnown
     ? `RETURNING PATIENT — ${patient.name === "Unknown Caller" ? "greet them and ask their name" : `greet them by name (${patient.name})`}.
 CURRENT RECORD ON FILE: ${formatExisting(patient)}
@@ -129,9 +142,15 @@ If they're calling about this same appointment, treat it as a RESCHEDULE
 If they want something new or different, treat it as a fresh booking.`
     : `NEW CALLER — no record on file yet. Ask their name naturally during the call.`;
 
-  return `${BASE}
+  const opening = customPrompt
+    ? "CALL TYPE: INBOUND — the caller dialled this number."
+    : `CALL TYPE: INBOUND — the patient called the hospital. Answer: "नमस्ते, Sanjeevani Hospital में आपका स्वागत है, मैं रवि बोल रहा हूँ। कैसे मदद कर सकता हूँ?" Let them explain first, then guide the call.`;
 
-CALL TYPE: INBOUND — the patient called the hospital. Answer: "Namaste, Sanjeevani Hospital mein aapka swagat hai, main Ravi bol raha hoon. Kaise madad kar sakta hoon?" Let them explain first, then guide the call.
+  return `${customPrompt || BASE}
+
+${SPEECH_RULES}
+
+${opening}
 
 CURRENT TIME: ${nowIST()}
 
@@ -151,7 +170,7 @@ function formatExisting(patient: {
 }): string {
   if (!patient.treatment) return "No appointment on file yet.";
   const when = patient.nextDate
-    ? new Date(patient.nextDate).toISOString().slice(0, 16).replace("T", " ")
+    ? `${toIST(new Date(patient.nextDate)).toISOString().slice(0, 16).replace("T", " ")} IST`
     : "not scheduled (previous visit was an emergency)";
   return `treatment=${patient.treatment}, type=${patient.type ?? "regular"}, doctor=${patient.doctor ?? "unknown"}, nextDate=${when}`;
 }

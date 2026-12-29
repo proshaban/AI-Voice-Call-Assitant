@@ -1,9 +1,9 @@
-import { Type } from "@google/genai";
 import { prisma } from "./prisma.js";
-import type { LiveTool } from "./gemini.js";
+import { toIST } from "./prompt.js";
+import type { Tool } from "./sarvam/session.js";
 
 /**
- * Minimal Gemini Live tools for the hospital receptionist agent — just two:
+ * Minimal tools for the hospital receptionist agent — just two:
  *   book_appointment — saves/updates the patient's booking (new or reschedule)
  *   hangup_call       — ends the call (provider hangup handled by callSession)
  */
@@ -25,18 +25,40 @@ function istToDate(s: string): Date | null {
   return isNaN(d.getTime()) ? null : d;
 }
 
+/** Why a checkup can't be booked at this time, or null when it can. */
+function slotProblem(slot: Date): string | null {
+  if (slot.getTime() < Date.now()) return "That time is in the past. Agree on a future slot.";
+  const ist = toIST(slot);
+  if (ist.getUTCDay() === 0) return "No checkups on Sunday. Offer Monday or Tuesday.";
+  const minutes = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  if (minutes < 10 * 60 || minutes > 19 * 60 + 30 || minutes % 30 !== 0) {
+    return "Checkup slots start every 30 minutes from 10:00 to 19:30 IST.";
+  }
+  return null;
+}
+
 export type CallToolsState = {
   bookingSaved: boolean;
-  hangupRequested: boolean;
 };
 
 export function buildCallTools(opts: {
   patientId: string;
   onHangupRequested: () => void;
-}): { tools: LiveTool[]; state: CallToolsState } {
-  const state: CallToolsState = { bookingSaved: false, hangupRequested: false };
+}): { tools: Tool[]; state: CallToolsState } {
+  const state: CallToolsState = { bookingSaved: false };
+
+  // The last booking attempt failed, so the caller may think a visit is booked.
+  let bookingFailed = false;
+  let refusedHangups = 0;
 
   async function bookAppointment(args: Record<string, any>) {
+    bookingFailed = true;
+    const result = await saveBooking(args);
+    bookingFailed = !result.success;
+    return result;
+  }
+
+  async function saveBooking(args: Record<string, any>) {
     const { name, treatment, type, nextDate, doctor } = args;
 
     if (!VALID_TREATMENTS.includes(treatment)) {
@@ -57,6 +79,9 @@ export function buildCallTools(opts: {
       };
     }
 
+    const problem = parsedNextDate && slotProblem(parsedNextDate);
+    if (problem) return { success: false, error: problem };
+
     await prisma.patient.update({
       where: { id: opts.patientId },
       data: {
@@ -75,7 +100,7 @@ export function buildCallTools(opts: {
     return { success: true, message: "Appointment saved." };
   }
 
-  const tools: LiveTool[] = [
+  const tools: Tool[] = [
     {
       declaration: {
         name: "book_appointment",
@@ -83,25 +108,25 @@ export function buildCallTools(opts: {
           "MUST be called once at the end of every call, before hangup_call. " +
           "Saves the agreed appointment (new booking or reschedule) onto the patient record.",
         parameters: {
-          type: Type.OBJECT,
+          type: "object",
           properties: {
-            name: { type: Type.STRING, description: "Patient's name, if newly learned" },
+            name: { type: "string", description: "Patient's name, if newly learned" },
             treatment: {
-              type: Type.STRING,
+              type: "string",
               description:
                 "Specialty: cardiology | general_physician | orthopedics | gynecology | child_birth",
             },
             type: {
-              type: Type.STRING,
+              type: "string",
               description: "Booking type: regular | emergency",
             },
             nextDate: {
-              type: Type.STRING,
+              type: "string",
               description:
                 'Scheduled slot "YYYY-MM-DD HH:mm" (IST). Required for a regular booking, omit for emergency.',
             },
             doctor: {
-              type: Type.STRING,
+              type: "string",
               description: "Name of the doctor assigned, from the duty roster.",
             },
           },
@@ -115,10 +140,16 @@ export function buildCallTools(opts: {
         name: "hangup_call",
         description:
           "End the phone call. Call ONLY after saying goodbye AND after book_appointment succeeded.",
-        parameters: { type: Type.OBJECT, properties: {} },
+        parameters: { type: "object", properties: {} },
       },
+      endsCall: true,
       handler: async () => {
-        state.hangupRequested = true;
+        if (bookingFailed && refusedHangups++ < 2) {
+          return {
+            success: false,
+            error: "The booking is not saved yet. Fix it with book_appointment first.",
+          };
+        }
         opts.onHangupRequested();
         return { success: true, message: "Ending the call now." };
       },
