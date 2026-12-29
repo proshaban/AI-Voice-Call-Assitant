@@ -31,6 +31,16 @@ export class FakeSarvam {
   replies: Reply[] = [];
   stt: { ws: WebSocket; query: URLSearchParams; audioBytes: number }[] = [];
   tts: { query: URLSearchParams; config: any; texts: string[]; closed: boolean; ws: WebSocket }[] = [];
+  /** Requests for the notes after a call, and the answers to give (then a default one). */
+  notes: any[] = [];
+  noteReplies: string[] = [];
+  /** Batch transcription: what was uploaded, and what to answer. */
+  uploads: { headers: IncomingMessage["headers"]; bytes: number }[] = [];
+  spokenLines = [
+    { transcript: "नमस्ते, मैं clinic से बोल रही हूँ।", speaker_id: "0" },
+    { transcript: "जी, दवाई से आराम है।", speaker_id: "1" },
+  ];
+  private polls = 0;
   /** Bytes of audio per character of text. */
   bytesPerChar = 20;
   private utterance = 0;
@@ -105,12 +115,37 @@ export class FakeSarvam {
     });
   }
 
+  private batch(req: IncomingMessage, res: any, body: any) {
+    const json = (o: object, status = 200) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(o));
+    };
+    const path = req.url!.replace("/speech-to-text/job/v1", "");
+    if (path === "") return json({ job_id: "j1", job_state: "Accepted" }, 202);
+    if (path === "/upload-files") return json({ upload_urls: { [body.files[0]]: { file_url: `${this.url}/blob/in` } } });
+    if (path === "/j1/start") return json({ job_state: "Pending" });
+    if (path === "/j1/status") {
+      if (++this.polls % 2) return json({ job_state: "Running" });
+      return json({ job_state: "Completed", job_details: [{ state: "Success", outputs: [{ file_name: "0.json" }] }] });
+    }
+    if (path === "/download-files") return json({ download_urls: { "0.json": { file_url: `${this.url}/blob/out` } } });
+    json({}, 404);
+  }
+
   private async http(req: IncomingMessage, res: any) {
+    if (req.url === "/blob/in" && req.method === "PUT") {
+      this.uploads.push({ headers: req.headers, bytes: (await readBody(req)).length });
+      return res.writeHead(201).end();
+    }
+    if (req.url === "/blob/out") {
+      return res.writeHead(200).end(JSON.stringify({ transcript: "x", diarized_transcript: { entries: this.spokenLines } }));
+    }
     const body = JSON.parse((await readBody(req)) || "{}");
     if (req.headers["api-subscription-key"] !== this.key) {
       res.writeHead(403, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ error: { message: "Invalid key" } }));
     }
+    if (req.url!.startsWith("/speech-to-text/job/v1")) return this.batch(req, res, body);
     if (req.url === "/text-to-speech") {
       res.writeHead(body.speaker === "brandnew_hi_sales" ? 200 : 400, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ error: { message: "Speaker is not compatible" } }));
@@ -118,6 +153,14 @@ export class FakeSarvam {
     if (!body.stream) {
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end("{}");
+    }
+    if (!body.tools) {
+      this.notes.push(body);
+      const content =
+        this.noteReplies.shift() ??
+        `Here it is: ${JSON.stringify({ title: "Visit booked", details: "The caller asked for a visit.", quality: "good", qualityReason: "Got a slot." })}`;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      return res.end(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\ndata: [DONE]\n\n`);
     }
     this.chats.push(body);
     const reply = this.replies.shift() ?? { text: "ठीक है, बताइए।" };
@@ -147,15 +190,41 @@ export class FakePlivo {
   authId = "MATESTAUTHID";
   authToken = "plivo-test-token-5678";
   hangups: string[] = [];
-  private server = createServer((req, res) => {
+  /** Calls placed through the API. */
+  placed: any[] = [];
+  /** Call ids being recorded, with the callback address. */
+  recorded: { uuid: string; callback: string }[] = [];
+  refuseCalls = false;
+  private server = createServer(async (req, res) => {
+    const text = await readBody(req);
+    const json = (o: object, status = 200) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(o));
+    };
+    if (req.url === "/recordings/call.mp3") {
+      res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": 9 });
+      return res.end("mp3-bytes");
+    }
     const expected = `Basic ${Buffer.from(`${this.authId}:${this.authToken}`).toString("base64")}`;
     if (req.headers.authorization !== expected) return res.writeHead(401).end();
-    const call = /\/Call\/([^/]+)\/$/.exec(req.url!);
+    const path = req.url!.replace(`/v1/Account/${this.authId}/`, "");
+    const call = /^(?:Call|Request)\/([^/]+)\/$/.exec(path);
     if (req.method === "DELETE" && call) {
       this.hangups.push(call[1]);
       return res.writeHead(204).end();
     }
-    res.writeHead(200).end("{}");
+    if (req.method === "POST" && path === "Call/") {
+      if (this.refuseCalls) return json({ error: "insufficient balance" }, 400);
+      this.placed.push(JSON.parse(text));
+      return json({ message: "call fired", request_uuid: `req-${this.placed.length}` }, 201);
+    }
+    const record = /^Call\/([^/]+)\/Record\/$/.exec(path);
+    if (req.method === "POST" && record) {
+      this.recorded.push({ uuid: record[1], callback: JSON.parse(text).callback_url });
+      return json({ message: "call recording started" }, 202);
+    }
+    if (path.startsWith("Recording/")) return json({ objects: [] });
+    json({});
   });
   async start() {
     this.url = await listen(this.server);

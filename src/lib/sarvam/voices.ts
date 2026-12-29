@@ -1,5 +1,5 @@
 // Voice IDs published in Sarvam's official SDK (sarvamai 1.1.25). Newer voices are
-// accepted too: the admin API checks an unknown ID with Sarvam before saving it.
+// accepted too: the settings API checks an unknown ID with Sarvam before saving it.
 export const BULBUL_V3_VOICES: readonly string[] = [
   "aayan",
   "aditya",

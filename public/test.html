@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<title>Hospital Call Assistant — Local Test</title>
+<title>ClinicMate — Local Test</title>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 760px; margin: 24px auto; padding: 0 16px; background: #0f1115; color: #e6e6e6; }
   h1 { font-size: 1.2rem; }
@@ -22,11 +22,11 @@
 </style>
 </head>
 <body>
-<h1>🎙️ Hospital Call Assistant — Local Test (browser mic ↔ Sarvam)</h1>
+<h1>🎙️ ClinicMate — Local Test (browser mic ↔ Sarvam)</h1>
 
 <fieldset id="loginBox">
-  <legend>Admin login</legend>
-  <div><label>Username</label><input id="username" autocomplete="username" /></div>
+  <legend>Login</legend>
+  <div><label>Email</label><input id="email" type="email" autocomplete="username" /></div>
   <div><label>Password</label><input id="password" type="password" autocomplete="current-password" /></div>
   <button id="loginBtn" type="button">Log in</button>
 </fieldset>
@@ -40,17 +40,9 @@
   </div>
   <div style="margin-top:8px; border-top: 1px dashed #333; padding-top: 8px;">
     <div><label>Name</label><input id="newName" placeholder="Test Patient" /></div>
-    <div><label>Phone</label><input id="newPhone" placeholder="+919999999999" /></div>
+    <div><label>Phone</label><input id="newPhone" placeholder="10 digits" /></div>
     <div>
-      <label>Treatment</label>
-      <select id="newTreatment">
-        <option value="">— none yet —</option>
-        <option value="cardiology">Cardiology</option>
-        <option value="general_physician">General Physician</option>
-        <option value="orthopedics">Orthopedics</option>
-        <option value="gynecology">Gynecology</option>
-        <option value="child_birth">Child Birth (Obstetrics)</option>
-      </select>
+      <label>Problem</label><input id="newProblem" placeholder="optional" />
     </div>
     <button id="createLead" type="button">Create test patient</button>
   </div>
@@ -61,8 +53,10 @@
   <div>
     <label>Scenario</label>
     <select id="scenarioSelect">
-      <option value="new">New caller (no appointment on file)</option>
-      <option value="followup">Follow-up (returning patient, has a record)</option>
+      <option value="inbound_new">Inbound — first call</option>
+      <option value="inbound_followup">Inbound — known client</option>
+      <option value="outbound_new">Outbound — first call</option>
+      <option value="outbound_followup">Outbound — follow-up</option>
     </select>
   </div>
   <div>
@@ -86,25 +80,25 @@ const stopBtn = document.getElementById("stopBtn");
 
 const numberSelect = document.getElementById("numberSelect");
 
-let patientsById = {};
-let adminToken = "";
+let token = "";
 
 async function api(path, options = {}) {
   const res = await fetch(path, {
     ...options,
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
   });
   return res.json();
 }
 
 document.getElementById("loginBtn").onclick = async () => {
-  const username = document.getElementById("username").value;
+  const email = document.getElementById("email").value;
   const password = document.getElementById("password").value;
-  const body = await api("/api/admin/login", { method: "POST", body: JSON.stringify({ username, password }) });
+  const body = await api("/api/auth/login", { method: "POST", body: JSON.stringify({ email, password }) });
   if (!body.success) { log("e", "Login failed: " + body.error); return; }
-  adminToken = body.data.token;
+  token = body.data.token;
   document.getElementById("loginBox").hidden = true;
-  const numbers = await api("/api/admin/numbers");
+  const numbers = await api("/api/settings/numbers");
+  if (!numbers.success) { log("e", numbers.error); return; }
   for (const n of numbers.data) numberSelect.add(new Option(`${n.label} — ${n.number}`, n.id));
   await loadLeads();
 };
@@ -124,15 +118,15 @@ function setStatus(t) { statusEl.textContent = t; }
 
 // ── Patients ─────────────────────────────────────────────
 async function loadLeads() {
-  if (!adminToken) return;
-  const { success, data, error } = await api("/api/patients");
+  if (!token) return;
+  const { success, data, error } = await api("/api/patients?pageSize=100");
   if (!success) { log("e", error); return; }
-  patientsById = Object.fromEntries(data.map((p) => [p.id, p]));
   leadSelect.innerHTML = "";
   for (const p of data) {
     const opt = document.createElement("option");
     opt.value = p.id;
-    const booking = p.treatment ? `${p.treatment}/${p.type}${p.doctor ? " — " + p.doctor : ""}` : "no booking yet";
+    const when = p.nextDate && new Date(p.nextDate).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" });
+    const booking = p.emergencyCase ? "emergency" : when ? `${when}${p.assignedDoctor ? " — " + p.assignedDoctor.name : ""}` : "no booking yet";
     opt.textContent = `${p.name} — ${p.phone} (${booking})`;
     leadSelect.appendChild(opt);
   }
@@ -142,29 +136,18 @@ async function loadLeads() {
     opt.textContent = "— no patients yet, create one below —";
     leadSelect.appendChild(opt);
   }
-  syncScenarioToSelection();
 }
 document.getElementById("refreshLeads").onclick = loadLeads;
 
-// Default the scenario to whatever actually matches the selected patient's
-// record, but the tester can still flip it before starting the call — e.g.
-// force "Follow-up" on a fresh, no-history patient to test that branch.
-function syncScenarioToSelection() {
-  const p = patientsById[leadSelect.value];
-  scenarioSelect.value = p && p.treatment ? "followup" : "new";
-}
-leadSelect.addEventListener("change", syncScenarioToSelection);
-
 document.getElementById("createLead").onclick = async () => {
   const name = document.getElementById("newName").value.trim() || "Test Patient";
-  const phone = document.getElementById("newPhone").value.trim() || "+919999999999";
-  const treatment = document.getElementById("newTreatment").value || undefined;
-  const body = await api("/api/patients", { method: "POST", body: JSON.stringify({ name, phone, treatment }) });
+  const phone = document.getElementById("newPhone").value.trim() || "9999999999";
+  const problem = document.getElementById("newProblem").value.trim() || undefined;
+  const body = await api("/api/patients", { method: "POST", body: JSON.stringify({ name, phone, problem }) });
   if (!body.success) { log("e", "Create failed: " + body.error); return; }
   log("s", `Patient created: ${body.data.id}`);
   await loadLeads();
   leadSelect.value = body.data.id;
-  syncScenarioToSelection();
 };
 
 // ── Audio playback (server sends PCM16 @ 24kHz binary) ───
@@ -222,14 +205,12 @@ startBtn.onclick = async () => {
   const patientId = leadSelect.value;
   if (!patientId) { log("e", "Pick or create a patient first."); return; }
 
-  const known = scenarioSelect.value === "followup";
-
   startBtn.disabled = true;
   setStatus("Connecting…");
   const numberId = numberSelect.value || undefined;
-  const call = await api("/api/admin/test-call", {
+  const call = await api("/api/settings/test-call", {
     method: "POST",
-    body: JSON.stringify({ patientId, known, numberId }),
+    body: JSON.stringify({ patientId, type: scenarioSelect.value, numberId }),
   });
   if (!call.success) { log("e", "Could not start: " + call.error); cleanup(); return; }
   const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -240,8 +221,8 @@ startBtn.onclick = async () => {
     if (ev.data instanceof ArrayBuffer) { playChunk(ev.data); return; }
     let msg; try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === "ready") {
-      setStatus(`Live — ${msg.patient.name} (${msg.scenario === "followup" ? "follow-up" : "new caller"}). Speak!`);
-      log("s", `Session ready — scenario: ${msg.scenario === "followup" ? "follow-up / returning patient" : "new caller"}.`);
+      setStatus(`Live — ${msg.patient.name} (${msg.callType}). Speak!`);
+      log("s", `Session ready — ${msg.callType}.`);
       stopBtn.disabled = false;
     } else if (msg.type === "transcript") {
       log(msg.role === "user" ? "u" : "a", (msg.role === "user" ? "You: " : "Agent: ") + msg.text);

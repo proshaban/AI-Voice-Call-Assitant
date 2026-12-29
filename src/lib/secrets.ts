@@ -2,7 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from "crypto";
 import { prisma } from "./prisma.js";
 
 /**
- * API credentials, set through the admin API and stored encrypted
+ * API credentials, set through the settings API and stored encrypted
  * (AES-256-GCM). The only key kept outside the database is
  * SETTINGS_ENCRYPTION_KEY. Plain values never leave the server.
  */
@@ -48,12 +48,12 @@ export async function getSecret(name: SecretName): Promise<string | null> {
     return decrypt(name, row.ciphertext);
   } catch {
     throw new Error(
-      `Stored ${name} can't be decrypted. SETTINGS_ENCRYPTION_KEY has changed: save the key again in the admin API.`,
+      `Stored ${name} can't be decrypted. SETTINGS_ENCRYPTION_KEY has changed: save the key again in the settings API.`,
     );
   }
 }
 
-/** What the admin API may show: whether each key is set, and its last 4 characters. */
+/** What the settings API may show: whether each key is set, and its last 4 characters. */
 export async function describeSecrets() {
   const rows = new Map((await prisma.secret.findMany()).map((r) => [r.name, r]));
   return Object.fromEntries(

@@ -163,7 +163,7 @@ export function applyPatch(base: SarvamSettings, patch: unknown): SarvamSettings
 export const isKnownVoice = (speaker: string) =>
   BULBUL_V3_VOICES.includes(speaker) || BULBUL_V4_VOICES.includes(speaker);
 
-/** Choices and limits for the admin panel's form. */
+/** Choices and limits for the portal's form. */
 export const SETTINGS_OPTIONS = {
   stt: {
     models: STT_MODELS,
