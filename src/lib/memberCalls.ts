@@ -9,7 +9,7 @@ import { endCall, runAi } from "./callSession.js";
 import { clientByPhone } from "./clients.js";
 import { callRequests, createOutboundCall, ring } from "./outbound.js";
 import { callScope, clientScope, patientScope, type SessionUser } from "./permissions.js";
-import { toLocal10 } from "./phone.js";
+import { toDialable } from "./phone.js";
 import { PhoneLine } from "./phoneLine.js";
 import { cancelCallRequest, hangupCall } from "./plivo.js";
 import { prisma } from "./prisma.js";
@@ -20,7 +20,7 @@ import { membersWithPhone } from "./push.js";
  * The portal keeps one WebSocket open; the phone's audio is relayed over it.
  *
  *   portal → server: { type: "dial", patientId } or { type: "dial", clientId, patientId? }
- *                    or { type: "dial", phone }, any Indian number
+ *                    or { type: "dial", phone }, any number
  *                    | { type: "accept" | "decline" | "transfer" | "hangup", callId }
  *                    | { type: "ping" }, and the microphone as binary PCM16 8 kHz
  *   server → portal: { type: "ready" | "ringing" | "dialling" | "connected" | "taken" | "ended"
@@ -267,9 +267,9 @@ type Whom = { clientId?: unknown; patientId?: unknown; phone?: unknown };
  */
 async function findWhom(user: SessionUser, { clientId, patientId, phone }: Whom) {
   if (typeof phone === "string") {
-    const local = toLocal10(phone);
-    if (!local) throw new Error("Only 10-digit Indian numbers can be called");
-    return { client: await clientByPhone(local), patient: null };
+    const number = toDialable(phone);
+    if (!number) throw new Error("This number is not complete. For another country, start with + and its code");
+    return { client: await clientByPhone(number), patient: null };
   }
   if (typeof patientId === "string") {
     const patient = await prisma.patient.findFirst({
@@ -350,20 +350,23 @@ export function attachMemberLine(line: PhoneLine, phone: PhoneCall): void {
   }
 }
 
+/** Causes that mean the phone never rang, for example because the account may not call that country. */
+const NOT_PLACED = /barred|invalid|not allowed|forbidden|permission|unsupported|balance|out of service|fail|error/i;
+
 /** Plivo says the call is over before it had an audio stream. */
-export function memberCallEnded(callId: string): void {
+export function memberCallEnded(callId: string, cause = ""): void {
   const call = calls.get(callId);
-  if (call && !call.line) forget(call, "no_answer");
+  if (call && !call.line) forget(call, "no_answer", NOT_PLACED.test(cause) ? cause : undefined);
 }
 
 // ── The end ───────────────────────────────────────────────────────────────
 
-function forget(call: MemberCall, reason: string): void {
+function forget(call: MemberCall, reason: string, detail?: string): void {
   clearTimeout(call.timer);
   const wasRinging = call.phase === "ringing";
   call.phase = "ended";
   calls.delete(call.callId);
-  const message = { type: "ended", callId: call.callId, reason };
+  const message = { type: "ended", callId: call.callId, reason, detail };
   if (wasRinging) tell(call.ringFor, message);
   else send(call.agent, message);
   if (call.agent?.call === call) call.agent.call = null;

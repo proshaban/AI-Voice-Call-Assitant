@@ -154,10 +154,10 @@ test("member call: calls a client back who has no patient, only when they may se
   await Promise.all([portal.close(), other.close()]);
 });
 
-test("member call: any Indian number from the dialer, which becomes a client", async () => {
+test("member call: any number from the dialer, which becomes a client", async () => {
   const portal = await Portal.open(asha.token);
   portal.send({ type: "dial", phone: "112" });
-  assert.match((await portal.got("error")).message, /10-digit/);
+  assert.match((await portal.got("error")).message, /not complete/);
   portal.send({ type: "dial", phone: "+91 98222 00066" });
   const { callId, client } = await portal.got("dialling");
   assert.equal(client.phone, "9822200066");
@@ -166,6 +166,16 @@ test("member call: any Indian number from the dialer, which becomes a client", a
   portal.send({ type: "hangup", callId });
   const row = await until("closed", () => prisma.call.findFirst({ where: { id: callId, endedAt: { not: null } } }));
   assert.deepEqual([row.clientId, row.patientId, row.userId], [client.id, null, asha.id]);
+
+  // Another country, which the Plivo account may not call
+  portal.events = [];
+  portal.send({ type: "dial", phone: "00971 50 123 4567" });
+  const abroad = await portal.got("dialling");
+  assert.equal(abroad.client.phone, "+971501234567");
+  const placed = await until("the call", () => plivo.placed[1]);
+  assert.equal(placed.to, "971501234567");
+  await webhook(placed.hangup_url.replace(/^https:\/\/[^/]+/, ""), { CallUUID: "mem-abroad", HangupCauseName: "Destination Country Barred" });
+  assert.equal((await portal.got("ended", abroad.callId)).detail, "Destination Country Barred");
   await portal.close();
 });
 

@@ -126,7 +126,7 @@ and what belongs to those.
 |---|---|
 | `{ "type": "dial", "patientId" }` | Call a patient |
 | `{ "type": "dial", "clientId" }` | Call a client back, also one without patients |
-| `{ "type": "dial", "phone" }` | Call any Indian number. A new one is added to the clients |
+| `{ "type": "dial", "phone" }` | Call any number, with `+` and the country code outside India. A new one is added to the clients |
 | `{ "type": "accept" \| "decline" \| "transfer" \| "hangup", "callId" }` | |
 | `{ "type": "ping" }` | Answered with `pong` |
 | binary | Microphone, PCM16 mono 8 kHz |
@@ -135,7 +135,7 @@ and what belongs to those.
 |---|---|
 | `ready`, `ringing`, `dialling`, `connected` | |
 | `taken` | A colleague was faster |
-| `ended` with `reason`, `error` with `message` | |
+| `ended` with `reason` (and `detail` when the phone never rang), `error` with `message` | |
 | binary | The caller, PCM16 mono 8 kHz |
 
 After a lost connection, open a new socket within 15 seconds and the call goes on.

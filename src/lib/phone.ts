@@ -29,6 +29,17 @@ export function toLocal10(raw: string): string | null {
 }
 
 /**
+ * Any number a person may type to call it, as it is kept in the database: 10
+ * digits for India (a toll-free one has 11), otherwise "+" and the country code.
+ */
+export function toDialable(raw: string): string | null {
+  const kept = raw.trim().replace(/[^\d+]/g, "").replace(/^00/, "+");
+  if (/^\+(?!91)/.test(kept)) return /^\+[1-9]\d{7,14}$/.test(kept) ? kept : null;
+  const digits = kept.replace(/^\+?0*/, "");
+  return /^18[06]0\d{7}$/.test(digits) ? digits : toLocal10(kept);
+}
+
+/**
  * The same for a caller ID from Plivo, which always has a country code or a
  * leading 0. A bare 10-digit one may be foreign (65 + 8 digits), so it is refused.
  */
@@ -39,4 +50,4 @@ export function callerLocal10(raw: string | undefined): string | null {
 }
 
 /** How Plivo wants a number: digits with country code, no "+". */
-export const toPlivoNumber = (local10: string) => `91${local10}`;
+export const toPlivoNumber = (phone: string) => (phone.startsWith("+") ? phone.slice(1) : `91${phone}`);

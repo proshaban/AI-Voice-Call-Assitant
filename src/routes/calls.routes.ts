@@ -181,8 +181,8 @@ callsRouter.post(
     if (!row || row.endedAt) return;
     // With an audio stream, the conversation closes its own record.
     if (callsOnLine.has(row.id)) return;
-    memberCallEnded(row.id);
     const cause = req.body?.HangupCauseName ?? req.body?.HangupCause ?? req.body?.CallStatus;
+    memberCallEnded(row.id, String(cause ?? ""));
     await finishCall(row.id, { status: unanswered(row), hangupCause: String(cause ?? "Hung up"), transcript: [] });
   }),
 );

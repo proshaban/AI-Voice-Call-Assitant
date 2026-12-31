@@ -4,18 +4,23 @@ import { z } from "zod";
 import { HttpError, ok, okPage, paging, route } from "../lib/http.js";
 import { patientInclude, showPatient, summaryInclude } from "../lib/patients.js";
 import { callScope, clientScope, need, patientScope, summaryScope } from "../lib/permissions.js";
-import { toLocal10 } from "../lib/phone.js";
+import { toDialable, toLocal10 } from "../lib/phone.js";
 import { prisma } from "../lib/prisma.js";
 import { callListSelect, showCall } from "./calls.routes.js";
 
 export const clientsRouter = Router();
 
-export const phoneField = z.string().max(30).transform((raw, ctx) => {
-  const phone = toLocal10(raw);
-  if (phone) return phone;
-  ctx.addIssue({ code: "custom", message: "must be a 10-digit Indian phone number" });
-  return z.NEVER;
-});
+const phoneBy = (read: (raw: string) => string | null, message: string) =>
+  z.string().max(30).transform((raw, ctx) => {
+    const phone = read(raw);
+    if (phone) return phone;
+    ctx.addIssue({ code: "custom", message });
+    return z.NEVER;
+  });
+
+export const phoneField = phoneBy(toLocal10, "must be a 10-digit Indian phone number");
+/** Clients that came from the dialer may live abroad, and can still be changed. */
+const anyPhone = phoneBy(toDialable, "must be a 10-digit Indian phone number, or start with + and the country code");
 
 const fields = z.strictObject({
   name: z.string().trim().min(1).max(100).nullable(),
@@ -104,7 +109,7 @@ clientsRouter.patch(
   "/:id",
   need("clients.update"),
   route(async (req, res) => {
-    const data = fields.partial().parse(req.body);
+    const data = fields.extend({ phone: anyPhone }).partial().parse(req.body);
     await visible(req.user, req.params.id);
     ok(res, await prisma.client.update({ where: { id: req.params.id }, data }));
   }),
