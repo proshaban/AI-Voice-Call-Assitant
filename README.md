@@ -57,7 +57,8 @@ added in the portal, and `followupLeadMinutes` before their next visit. Only
 within the calling hours, never clients marked `doNotCall`, and again after
 `retryGapMinutes` when nobody answers. "Call now" skips the wait, not the hours.
 
-**A team member calls** from the browser; the server passes the audio on.
+**A team member calls** from the browser or the app; the server passes the audio on.
+While a call rings or in the middle of it, they can pass it to the AI (`transfer`).
 
 **After the call** the transcript becomes a summary with a rating. Without a
 transcript (calls by the team, or a server restart) Plivo's recording is

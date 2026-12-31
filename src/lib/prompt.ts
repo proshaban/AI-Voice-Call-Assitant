@@ -49,6 +49,8 @@ export function buildCallPrompt(opts: {
   about?: (Patient & { assignedDoctor: { name: string } | null }) | null;
   doctors: DoctorWithTimings[];
   recorded: boolean;
+  /** A team member was talking with them and passed the call on. */
+  handedOver?: boolean;
 }): string {
   const { ai, type, client, patients, about } = opts;
   const scenario = ai.scenarios[type];
@@ -67,7 +69,12 @@ PERSONALITY:
 ${opts.personality || ai.personality}`,
     TOOL_RULES,
     SPEECH_RULES,
-    `THIS CALL: ${outbound ? "OUTBOUND, you are calling them" : "INBOUND, they called the clinic"}.
+    opts.handedOver
+      ? `THIS CALL: a team member was already talking with them and has just passed the call to you. You did not hear what was said.
+Do not greet them as if the call began now. Say in one short sentence who you are and that you will take it from here, then ask what they need. If they refer to something they told the team member, ask for it again politely.
+Your usual instructions, as far as they still fit:
+${fill(scenario.instructions)}`
+      : `THIS CALL: ${outbound ? "OUTBOUND, you are calling them" : "INBOUND, they called the clinic"}.
 Open with: "${fill(scenario.opening)}"
 ${opts.recorded ? `${outbound ? "Once they have confirmed who they are" : "Right after the greeting"}, say briefly that the call is recorded.\n` : ""}${fill(scenario.instructions)}`,
     `CURRENT TIME: ${describeIST(new Date())}. Use it to work out "कल", "परसों", "शाम को".`,
@@ -89,6 +96,6 @@ ${patients.map((p) => `- ${p.ref}: ${p.name} (${p.relation})`).join("\n") || "- 
       : "No visit is booked.";
     parts.push(`THE CALL IS ABOUT: ${ref} ${about.name}. ${visit} Say this only after they have confirmed who they are.`);
   }
-  parts.push(outbound ? "Begin with the opening now." : "Begin by answering the call now.");
+  parts.push(opts.handedOver ? "Take over the call now." : outbound ? "Begin with the opening now." : "Begin by answering the call now.");
   return parts.join("\n\n");
 }

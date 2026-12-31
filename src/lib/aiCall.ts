@@ -19,6 +19,8 @@ export type AiCall = {
   settings: SarvamSettings;
   apiKey: string;
   maxCallMs: number;
+  /** A team member talked first and passed the call on. */
+  handedOver: boolean;
 };
 
 export async function prepareAiCall(opts: {
@@ -26,6 +28,7 @@ export async function prepareAiCall(opts: {
   client: Client | null;
   about?: Patient | null;
   number?: PhoneNumber | null;
+  handedOver?: boolean;
 }): Promise<AiCall> {
   const { type, client, number } = opts;
   const [apiKey, ai, calls, settings, doctors, rows] = await Promise.all([
@@ -59,10 +62,12 @@ export async function prepareAiCall(opts: {
       about: opts.about && rows.find((p) => p.id === opts.about!.id),
       doctors,
       recorded: ai.recordingNotice && calls.recordingEnabled,
+      handedOver: opts.handedOver,
     }),
     settings,
     apiKey,
     maxCallMs: calls.maxCallMinutes * 60e3,
+    handedOver: opts.handedOver ?? false,
   };
 }
 

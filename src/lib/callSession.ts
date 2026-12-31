@@ -49,7 +49,8 @@ export async function endCall(line: PhoneLine, call: { callId: string; callUuid:
   await finishCall(call.callId, end).catch((err) => console.error(`[call] ${call.callId} not closed:`, err));
 }
 
-function runAi(line: PhoneLine, call: PhoneCall, ai: AiCall) {
+/** `recorded`: only for a call a team member passed on; the recording then has all of it. */
+export function runAi(line: PhoneLine, call: { callId: string; callUuid: string }, ai: AiCall, recorded = false) {
   const { callId, callUuid } = call;
   const outbound = ai.type.startsWith("outbound");
   const transcript: TranscriptLine[] = [];
@@ -102,7 +103,7 @@ function runAi(line: PhoneLine, call: PhoneCall, ai: AiCall) {
     {
       ...GUARD_DEFAULTS,
       // Someone who calls us is never a voicemail.
-      machineWindowMs: outbound ? GUARD_DEFAULTS.machineWindowMs : -1,
+      machineWindowMs: outbound && !ai.handedOver ? GUARD_DEFAULTS.machineWindowMs : -1,
       maxCallMs: ai.maxCallMs,
     },
   );
@@ -134,11 +135,12 @@ function runAi(line: PhoneLine, call: PhoneCall, ai: AiCall) {
     guard.stop();
     session.close();
     // Voicemail, or picked up without a word: nobody was reached.
-    const reached = callerSpoke && !guard.machine;
+    const reached = ai.handedOver || (callerSpoke && !guard.machine);
     await endCall(line, call, {
       status: outbound && !reached ? "no_answer" : status,
       hangupCause,
-      transcript,
+      // The AI heard only its own part: left out, the summary comes from the recording.
+      transcript: ai.handedOver && recorded ? undefined : transcript,
     });
   }
 
@@ -147,8 +149,8 @@ function runAi(line: PhoneLine, call: PhoneCall, ai: AiCall) {
   if (line.gone) return void onCallerGone();
   session.start();
   guard.start();
-  // An outbound call was marked when the phone was picked up.
-  if (!outbound) {
+  // An outbound call was marked when the phone was picked up, a passed on one when the member took it.
+  if (!outbound && !ai.handedOver) {
     markAnswered(callId, callUuid, { handledBy: "ai", userId: null }).catch((err) => console.error("[call]", err));
   }
 }

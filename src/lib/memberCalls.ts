@@ -1,10 +1,11 @@
 import type WebSocket from "ws";
+import { prepareAiCall } from "./aiCall.js";
 import { getAppSettings } from "./appSettings.js";
 import { mulawToPcm, pcmToMulaw } from "./audio.js";
 import { loadUser } from "./auth.js";
 import type { PhoneCall } from "./callRegistry.js";
 import { CallEnd, finishCall, markAnswered } from "./callRecords.js";
-import { endCall } from "./callSession.js";
+import { endCall, runAi } from "./callSession.js";
 import { callRequests, createOutboundCall, ring } from "./outbound.js";
 import { patientScope } from "./permissions.js";
 import { PhoneLine } from "./phoneLine.js";
@@ -15,7 +16,8 @@ import { prisma } from "./prisma.js";
  * Calls that a team member talks on in the browser (the idea is from TSK India).
  * The portal keeps one WebSocket open; the phone's audio is relayed over it.
  *
- *   portal → server: { type: "dial", patientId } | { type: "accept" | "decline" | "hangup", callId }
+ *   portal → server: { type: "dial", patientId }
+ *                    | { type: "accept" | "decline" | "transfer" | "hangup", callId }
  *                    | { type: "ping" }, and the microphone as binary PCM16 8 kHz
  *   server → portal: { type: "ready" | "ringing" | "dialling" | "connected" | "taken" | "ended"
  *                    | "error" | "pong", … }, and the caller as binary PCM16 8 kHz
@@ -101,6 +103,8 @@ export function handleAgentSocket(ws: WebSocket, userId: string): void {
         tell([userId], { type: "ended", callId: call.callId, reason: "declined" });
         if (!call.ringFor.size) notTaken(call);
         return;
+      case "transfer":
+        return void transfer(agent, call).catch(failed);
       case "hangup":
         if (call?.userId === userId) void end(call, "normal_hangup", "Ended by the team member").catch(logError);
     }
@@ -179,12 +183,12 @@ export function ringMembers(line: PhoneLine, phone: PhoneCall, onNotTaken: () =>
 }
 
 /** Nobody took it: the AI answers on the same line, and the caller hears ringing until it speaks. */
-function notTaken(call: MemberCall): void {
+function notTaken(call: MemberCall, reason = "missed"): void {
   if (call.phase !== "ringing") return;
   call.phase = "ended";
   clearTimeout(call.timer);
   calls.delete(call.callId);
-  tell(call.ringFor, { type: "ended", callId: call.callId, reason: "missed" });
+  tell(call.ringFor, { type: "ended", callId: call.callId, reason });
   call.onNotTaken?.();
 }
 
@@ -200,6 +204,35 @@ async function accept(agent: Agent, call: MemberCall | undefined): Promise<void>
   connect(call, agent);
   tell(call.ringFor, { type: "taken", callId: call.callId }, agent);
   await markAnswered(call.callId, call.callUuid!, { handledBy: "member", userId: agent.userId });
+}
+
+/** A member gives the call to the AI: while it rings, for everyone it rings for, or in the middle of the talk. */
+async function transfer(agent: Agent, call: MemberCall | undefined): Promise<void> {
+  if (call?.phase === "ringing" && call.ringFor.has(agent.userId)) {
+    if (!call.info.aiAnswers) throw new Error("The AI is turned off in the settings");
+    return notTaken(call, "transferred");
+  }
+  if (call?.phase !== "connected" || call.userId !== agent.userId || !call.line || !call.callUuid) return;
+  const { line, callId, callUuid } = call;
+  const [settings, row] = await Promise.all([
+    getAppSettings("calls"),
+    prisma.call.findUniqueOrThrow({ where: { id: callId }, include: { client: true, patient: true, phoneNumber: true } }),
+  ]);
+  if (!settings.aiEnabled) throw new Error("The AI is turned off in the settings");
+  const ai = await prepareAiCall({
+    type: row.type,
+    client: row.client,
+    about: row.type.startsWith("outbound") ? row.patient : null,
+    number: row.phoneNumber,
+    handedOver: true,
+  });
+  if ((call.phase as string) !== "connected") return; // over, or passed on twice
+  line.onAudio = () => {};
+  forget(call, "transferred");
+  line.clear();
+  line.startRinging(); // until the AI speaks
+  runAi(line, { callId, callUuid }, ai, settings.recordingEnabled);
+  await prisma.call.updateMany({ where: { id: callId, endedAt: null }, data: { handledBy: "ai" } });
 }
 
 /** The phone's audio and this portal belong together from now on. */
@@ -227,6 +260,7 @@ async function dial(agent: Agent, patientId: string): Promise<void> {
     include: { client: true },
   });
   if (!patient) throw new Error("Patient not found");
+  const { aiEnabled } = await getAppSettings("calls");
   const row = await createOutboundCall({ client: patient.client, patient, userId: user.id });
   const call: MemberCall = {
     callId: row.id,
@@ -241,6 +275,7 @@ async function dial(agent: Agent, patientId: string): Promise<void> {
       direction: "outbound",
       client: { id: patient.client.id, name: patient.client.name, phone: patient.client.phone },
       patient: { id: patient.id, name: patient.name },
+      aiAnswers: aiEnabled,
     },
   };
   calls.set(call.callId, call);
