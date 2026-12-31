@@ -1,4 +1,5 @@
 import { randomBytes } from "crypto";
+import type { Client } from "@prisma/client";
 import type { AiCall } from "./aiCall.js";
 
 /**
@@ -14,9 +15,11 @@ export type PhoneCall = {
   kind: "phone";
   callId: string;
   callUuid: string;
-  /** The AI's part. Null when a team member placed the call. */
+  /** Null when the number is hidden or foreign. */
+  client: Client | null;
+  /** The AI's part. Null when a team member placed the call, or the AI is turned off. */
   ai: AiCall | null;
-  /** Team members whose portal rings before the AI answers. */
+  /** Team members whose portal rings first. */
   ringFor: string[];
 };
 /** A test call from the browser. */

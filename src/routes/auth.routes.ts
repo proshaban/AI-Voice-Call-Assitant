@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
+import { getAppSettings } from "../lib/appSettings.js";
 import { checkPassword, hashPassword, issueToken, loadUser, login, MIN_PASSWORD, requireLogin } from "../lib/auth.js";
 import { HttpError, ok, route } from "../lib/http.js";
 import type { SessionUser } from "../lib/permissions.js";
@@ -20,7 +21,15 @@ authRouter.post(
   }),
 );
 
-authRouter.get("/me", requireLogin, route(async (req, res) => ok(res, showMe(req.user))));
+authRouter.get(
+  "/me",
+  requireLogin,
+  route(async (req, res) => {
+    // Everyone may know whether the AI takes and makes calls, also without seeing the settings
+    const { aiEnabled } = await getAppSettings("calls");
+    ok(res, { ...showMe(req.user), aiEnabled });
+  }),
+);
 
 const passwordSchema = z.strictObject({
   currentPassword: z.string().max(500),

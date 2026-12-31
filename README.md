@@ -42,9 +42,15 @@ In `.env`, `ADMIN_EMAIL` replaces `ADMIN_USERNAME`. `/api/admin/*` is now
 **Someone calls the clinic**
 1. Plivo posts to `/api/calls/plivo/inbound`. The dialled number picks the voice
    settings and prompt, the caller's number finds or creates the client.
-2. If `ringMemberFirst` is on, the clinic is open and a team member responsible
-   for one of the client's patients is online, their portal rings first.
-3. Otherwise, or when nobody takes it, the AI answers on the same line.
+2. If `ringMemberFirst` is on and the clinic is open, the portals of team members
+   who are online and not on a call ring first: those responsible for the client's
+   patients, or else everyone who may take calls.
+3. Otherwise, or when all decline or nobody takes it in time, the AI answers on
+   the same line.
+
+With `aiEnabled` off, the AI neither answers nor makes calls. Calls then always
+ring the team, at any hour, and end as missed when nobody takes them. AI calls
+already running go on, and test calls and summaries still work.
 
 **The AI calls** patients assigned to it, at `nextCallAt`: shortly after they are
 added in the portal, and `followupLeadMinutes` before their next visit. Only

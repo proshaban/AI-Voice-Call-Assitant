@@ -98,9 +98,15 @@ callsRouter.post(
     if (row.endedAt) throw new Error(`Call ${callUuid} is already over`);
 
     try {
-      const [ai, settings] = await Promise.all([prepareAiCall({ type, client, number }), getAppSettings("calls")]);
-      const ringFor = client && settings.ringMemberFirst && isClinicOpen(settings) ? await membersToRing(client.id) : [];
-      return registerCall({ kind: "phone", callId: row.id, callUuid: plivoUuid, ai, ringFor });
+      const settings = await getAppSettings("calls");
+      const { aiEnabled } = settings;
+      const teamFirst = !aiEnabled || (settings.ringMemberFirst && isClinicOpen(settings));
+      const [ai, ringFor] = await Promise.all([
+        aiEnabled ? prepareAiCall({ type, client, number }) : null,
+        teamFirst ? membersToRing(client?.id ?? null, !aiEnabled) : [],
+      ]);
+      if (!ai && !ringFor.length) throw new Error("The AI is turned off and nobody in the team is online");
+      return registerCall({ kind: "phone", callId: row.id, callUuid: plivoUuid, client, ai, ringFor });
     } catch (err) {
       await finishCall(row.id, { status: "missed", hangupCause: (err as Error).message, transcript: [] });
       throw err;
@@ -139,7 +145,7 @@ callsRouter.post(
             number: row.phoneNumber,
           });
       await markAnswered(row.id, callUuid);
-      return registerCall({ kind: "phone", callId: row.id, callUuid, ai, ringFor: [] });
+      return registerCall({ kind: "phone", callId: row.id, callUuid, client: row.client, ai, ringFor: [] });
     } catch (err) {
       memberCallEnded(row.id);
       await finishCall(row.id, { status: "no_answer", hangupCause: (err as Error).message, transcript: [] });

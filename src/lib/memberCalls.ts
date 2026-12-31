@@ -1,5 +1,4 @@
 import type WebSocket from "ws";
-import type { AiCall } from "./aiCall.js";
 import { getAppSettings } from "./appSettings.js";
 import { mulawToPcm, pcmToMulaw } from "./audio.js";
 import { loadUser } from "./auth.js";
@@ -51,8 +50,6 @@ const send = (agent: Agent | null, message: object) => {
   if (isOpen(agent)) agent.ws.send(JSON.stringify(message));
 };
 const logError = (err: unknown) => console.error("[member-call]", err);
-
-export const isOnline = (userId: string) => [...agents].some((a) => a.userId === userId && isOpen(a));
 
 /** Still in the team, and allowed to take and make calls. */
 async function mayCall(userId: string) {
@@ -128,21 +125,31 @@ function tell(userIds: Iterable<string>, message: object, except?: Agent) {
   for (const agent of agents) if (ids.has(agent.userId) && agent !== except) send(agent, message);
 }
 
-// ── Inbound: the portal rings, then the AI takes over ─────────────────────
+// ── Inbound: the portal rings, then the AI takes over (when it is on) ─────
 
-/** Which members to ring for this client's call: those responsible for its patients and online. */
-export async function membersToRing(clientId: string): Promise<string[]> {
-  const patients = await prisma.patient.findMany({
-    where: { clientId, assignedUserId: { not: null } },
-    select: { assignedUserId: true },
-    distinct: ["assignedUserId"],
-  });
-  const online = patients.map((p) => p.assignedUserId!).filter(isOnline);
-  const allowed = await Promise.all(online.map(mayCall));
-  return online.filter((_, i) => allowed[i]);
+/**
+ * Which members to ring: those responsible for the client's patients, else
+ * everyone online. People on another call are left out, unless `evenBusy` and
+ * there is nobody else.
+ */
+export async function membersToRing(clientId: string | null, evenBusy: boolean): Promise<string[]> {
+  const online = [...new Set([...agents].filter(isOpen).map((a) => a.userId))];
+  if (!online.length) return [];
+  const [allowed, patients] = await Promise.all([
+    Promise.all(online.map(mayCall)),
+    clientId
+      ? prisma.patient.findMany({ where: { clientId, assignedUserId: { in: online } }, select: { assignedUserId: true } })
+      : [],
+  ]);
+  const team = online.filter((_, i) => allowed[i]);
+  const busy = new Set([...agents].filter((a) => a.call).map((a) => a.userId));
+  const free = team.filter((id) => !busy.has(id));
+  const candidates = free.length || !evenBusy ? free : team;
+  const responsible = candidates.filter((id) => patients.some((p) => p.assignedUserId === id));
+  return responsible.length ? responsible : candidates;
 }
 
-export function ringMembers(line: PhoneLine, phone: PhoneCall, ai: AiCall, onNotTaken: () => void): void {
+export function ringMembers(line: PhoneLine, phone: PhoneCall, onNotTaken: () => void): void {
   const call: MemberCall = {
     callId: phone.callId,
     callUuid: phone.callUuid,
@@ -152,7 +159,11 @@ export function ringMembers(line: PhoneLine, phone: PhoneCall, ai: AiCall, onNot
     agent: null,
     userId: null,
     ringFor: new Set(phone.ringFor),
-    info: { direction: "inbound", client: ai.client && { id: ai.client.id, name: ai.client.name, phone: ai.client.phone } },
+    info: {
+      direction: "inbound",
+      client: phone.client && { id: phone.client.id, name: phone.client.name, phone: phone.client.phone },
+      aiAnswers: phone.ai !== null,
+    },
     onNotTaken,
   };
   calls.set(call.callId, call);
@@ -167,7 +178,7 @@ export function ringMembers(line: PhoneLine, phone: PhoneCall, ai: AiCall, onNot
     });
 }
 
-/** Nobody took it: the AI answers on the same line. The caller hears ringing until it speaks. */
+/** Nobody took it: the AI answers on the same line, and the caller hears ringing until it speaks. */
 function notTaken(call: MemberCall): void {
   if (call.phase !== "ringing") return;
   call.phase = "ended";

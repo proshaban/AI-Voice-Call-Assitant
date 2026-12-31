@@ -92,6 +92,8 @@ export const CALL_LIMITS = {
 const limited = (key: keyof typeof CALL_LIMITS) => int(CALL_LIMITS[key][0], CALL_LIMITS[key][1]);
 
 const callsSchema = z.strictObject({
+  /** Off: the AI neither answers nor makes calls, only the team does. */
+  aiEnabled: z.boolean(),
   /** Clinic opening times, Sunday first. */
   businessHours: z
     .array(z.strictObject({ open: z.boolean(), start: hhmm, end: hhmm }).refine((d) => d.start < d.end, "start must be before end"))
@@ -112,7 +114,7 @@ const callsSchema = z.strictObject({
   maxConcurrentCalls: limited("maxConcurrentCalls"),
   maxCallMinutes: limited("maxCallMinutes"),
   ringTimeoutSeconds: limited("ringTimeoutSeconds"),
-  /** Ring the assigned team member's portal before the AI answers. */
+  /** Ring the team's portals before the AI answers. Always so while the AI is off. */
   ringMemberFirst: z.boolean(),
   memberRingSeconds: limited("memberRingSeconds"),
   recordingEnabled: z.boolean(),
@@ -120,6 +122,7 @@ const callsSchema = z.strictObject({
 export type CallSettings = z.infer<typeof callsSchema>;
 
 export const DEFAULT_CALLS: CallSettings = {
+  aiEnabled: true,
   businessHours: [0, 1, 2, 3, 4, 5, 6].map((day) => ({ open: day !== 0, start: "10:00", end: "20:00" })),
   outboundWindow: { start: "10:00", end: "18:00" },
   outboundDays: [1, 2, 3, 4, 5, 6],

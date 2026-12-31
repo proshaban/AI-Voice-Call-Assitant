@@ -14,6 +14,7 @@ const TICK_MS = Number(process.env.DIALER_TICK_MS) || 15_000;
 /** "Call now" in the portal: the same call, without waiting for its time. */
 export async function callPatientNow(patientId: string): Promise<string> {
   const settings = await getAppSettings("calls");
+  if (!settings.aiEnabled) throw new HttpError(409, "The AI is turned off in the call settings");
   if (!mayCallNow(settings)) {
     throw new HttpError(409, "It is outside the outbound calling hours in the call settings");
   }
@@ -29,7 +30,7 @@ export async function callPatientNow(patientId: string): Promise<string> {
 
 export async function dialDuePatients(): Promise<void> {
   const settings = await getAppSettings("calls");
-  if (!settings.autoDialerEnabled || !mayCallNow(settings)) return;
+  if (!settings.aiEnabled || !settings.autoDialerEnabled || !mayCallNow(settings)) return;
   const [live, sarvamKey, plivo, numbers] = await Promise.all([
     prisma.call.count({ where: { status: { in: LIVE }, handledBy: "ai", type: { in: ["outbound_new", "outbound_followup"] } } }),
     getSecret("sarvamApiKey"),

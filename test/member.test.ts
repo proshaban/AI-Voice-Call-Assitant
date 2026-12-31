@@ -218,3 +218,44 @@ test("inbound: nobody online or the clinic closed, the AI answers at once", asyn
   await closed.ended();
   await portal.close();
 });
+
+test("inbound: everyone online is rung for a new caller, and the AI answers when all decline", async () => {
+  await good("PATCH", "/api/settings/calls", { businessHours: OPEN, ringMemberFirst: true });
+  const [a, b] = [await Portal.open(asha.token), await Portal.open(bala.token)];
+  const call = await PhoneCall.dial("ring-7", "919822200077");
+  const ringing = await a.got("ringing");
+  await b.got("ringing", ringing.callId);
+  assert.equal(ringing.aiAnswers, true);
+  a.send({ type: "decline", callId: ringing.callId });
+  await a.got("ended", ringing.callId);
+  assert.equal(sarvam.chats.length, 0, "still ringing for the other one");
+  b.send({ type: "decline", callId: ringing.callId });
+  await until("the AI", () => spoken().length > 0);
+  call.ws.close();
+  assert.equal((await call.ended()).handledBy, "ai");
+  await Promise.all([a.close(), b.close()]);
+});
+
+test("inbound: with the AI off only the team is rung, also while the clinic is closed", async () => {
+  await good("PATCH", "/api/settings/calls", {
+    aiEnabled: false,
+    ringMemberFirst: false,
+    businessHours: OPEN.map((d) => ({ ...d, open: false })),
+  });
+  assert.equal((await good("GET", "/api/auth/me", undefined, asha.token)).aiEnabled, false);
+  const refused = await webhook("/api/calls/plivo/inbound", { CallUUID: "off-1", From: "919822200077", To: "918031234567" });
+  assert.match(await refused.text(), /<Hangup\/>/);
+  assert.equal((await prisma.call.findUniqueOrThrow({ where: { plivoUuid: "off-1" } })).status, "missed");
+
+  const portal = await Portal.open(asha.token);
+  const call = await PhoneCall.dial("off-2", "919822200077");
+  const { callId, aiAnswers } = await portal.got("ringing");
+  assert.equal(aiAnswers, false);
+  portal.send({ type: "decline", callId });
+  assert.equal((await call.ended()).status, "missed");
+  assert.ok(plivo.hangups.includes("off-2"));
+  assert.equal(sarvam.stt.length, 0);
+  assert.equal((await api("POST", `/api/patients/${mine.id}/call`)).status, 409);
+  await good("PATCH", "/api/settings/calls", { aiEnabled: true });
+  await portal.close();
+});

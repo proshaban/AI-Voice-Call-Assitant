@@ -26,10 +26,15 @@ export function handleMediaStream(ws: WebSocket, call: PhoneCall) {
       console.error(`[call] Stream does not belong to call ${call.callUuid}`);
       return line.close();
     }
-    if (!call.ai) return attachMemberLine(line, call);
-    if (!call.ringFor.length) return runAi(line, call, call.ai);
     const { ai } = call;
-    ringMembers(line, call, ai, () => runAi(line, call, ai));
+    if (call.ringFor.length) {
+      return ringMembers(line, call, () => {
+        if (ai) return runAi(line, call, ai);
+        void endCall(line, call, { status: "missed", hangupCause: "Nobody in the team took the call", transcript: [] });
+      });
+    }
+    if (ai) return runAi(line, call, ai);
+    attachMemberLine(line, call);
   });
   // Until someone takes over the line
   line.onGone = () => void endCall(line, call, { status: "missed", hangupCause: "Hung up before the call began", transcript: [] });
