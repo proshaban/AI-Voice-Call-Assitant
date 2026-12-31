@@ -6,8 +6,10 @@ import { loadUser } from "./auth.js";
 import type { PhoneCall } from "./callRegistry.js";
 import { CallEnd, finishCall, markAnswered } from "./callRecords.js";
 import { endCall, runAi } from "./callSession.js";
+import { clientByPhone } from "./clients.js";
 import { callRequests, createOutboundCall, ring } from "./outbound.js";
 import { callScope, clientScope, patientScope, type SessionUser } from "./permissions.js";
+import { toLocal10 } from "./phone.js";
 import { PhoneLine } from "./phoneLine.js";
 import { cancelCallRequest, hangupCall } from "./plivo.js";
 import { prisma } from "./prisma.js";
@@ -18,6 +20,7 @@ import { membersWithPhone } from "./push.js";
  * The portal keeps one WebSocket open; the phone's audio is relayed over it.
  *
  *   portal → server: { type: "dial", patientId } or { type: "dial", clientId, patientId? }
+ *                    or { type: "dial", phone }, any Indian number
  *                    | { type: "accept" | "decline" | "transfer" | "hangup", callId }
  *                    | { type: "ping" }, and the microphone as binary PCM16 8 kHz
  *   server → portal: { type: "ready" | "ringing" | "dialling" | "connected" | "taken" | "ended"
@@ -256,10 +259,18 @@ function connect(call: MemberCall, agent: Agent | null): void {
 
 // ── Outbound: a member calls a patient, or calls a client back ────────────
 
-type Whom = { clientId?: unknown; patientId?: unknown };
+type Whom = { clientId?: unknown; patientId?: unknown; phone?: unknown };
 
-/** Only whom this member may see: the patient, or the client itself or a call with them. */
-async function findWhom(user: SessionUser, { clientId, patientId }: Whom) {
+/**
+ * By id only whom this member may see: the patient, or the client itself or a call
+ * with them. A number they typed themselves becomes a client when it is new.
+ */
+async function findWhom(user: SessionUser, { clientId, patientId, phone }: Whom) {
+  if (typeof phone === "string") {
+    const local = toLocal10(phone);
+    if (!local) throw new Error("Only 10-digit Indian numbers can be called");
+    return { client: await clientByPhone(local), patient: null };
+  }
   if (typeof patientId === "string") {
     const patient = await prisma.patient.findFirst({
       where: { AND: [{ id: patientId }, typeof clientId === "string" ? { clientId } : {}, patientScope(user)] },

@@ -17,7 +17,7 @@ export const PERMISSIONS = {
   "doctors.view": "See doctors and their timings",
   "doctors.manage": "Add and change doctors",
   "calls.view": "See calls and transcripts",
-  "calls.make": "Call patients, also through the AI, and take calls",
+  "calls.make": "Call any number, let the AI call patients, and take calls",
   "calls.recording": "Listen to recordings",
   "team.view": "See the team",
   "team.manage": "Add and change team members",

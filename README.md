@@ -126,6 +126,7 @@ and what belongs to those.
 |---|---|
 | `{ "type": "dial", "patientId" }` | Call a patient |
 | `{ "type": "dial", "clientId" }` | Call a client back, also one without patients |
+| `{ "type": "dial", "phone" }` | Call any Indian number. A new one is added to the clients |
 | `{ "type": "accept" \| "decline" \| "transfer" \| "hangup", "callId" }` | |
 | `{ "type": "ping" }` | Answered with `pong` |
 | binary | Microphone, PCM16 mono 8 kHz |

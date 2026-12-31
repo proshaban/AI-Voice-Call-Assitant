@@ -154,6 +154,21 @@ test("member call: calls a client back who has no patient, only when they may se
   await Promise.all([portal.close(), other.close()]);
 });
 
+test("member call: any Indian number from the dialer, which becomes a client", async () => {
+  const portal = await Portal.open(asha.token);
+  portal.send({ type: "dial", phone: "112" });
+  assert.match((await portal.got("error")).message, /10-digit/);
+  portal.send({ type: "dial", phone: "+91 98222 00066" });
+  const { callId, client } = await portal.got("dialling");
+  assert.equal(client.phone, "9822200066");
+  assert.equal((await until("the call", () => plivo.placed[0])).to, "919822200066");
+  await quiet();
+  portal.send({ type: "hangup", callId });
+  const row = await until("closed", () => prisma.call.findFirst({ where: { id: callId, endedAt: { not: null } } }));
+  assert.deepEqual([row.clientId, row.patientId, row.userId], [client.id, null, asha.id]);
+  await portal.close();
+});
+
 test("inbound: with the switch off the AI answers at once, even with the member online", async () => {
   const portal = await Portal.open(asha.token);
   const call = await PhoneCall.dial("ring-0", "919822200001");
