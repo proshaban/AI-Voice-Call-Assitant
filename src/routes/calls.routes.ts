@@ -3,7 +3,7 @@ import { NextFunction, Request, Response, Router } from "express";
 import { Readable } from "stream";
 import { z } from "zod";
 import { callType, prepareAiCall } from "../lib/aiCall.js";
-import { getAppSettings, isClinicOpen } from "../lib/appSettings.js";
+import { getAppSettings } from "../lib/appSettings.js";
 import { requireLogin, requireOwnPassword } from "../lib/auth.js";
 import { registerCall } from "../lib/callRegistry.js";
 import { callsOnLine, finishCall, markAnswered, unanswered } from "../lib/callRecords.js";
@@ -101,7 +101,7 @@ callsRouter.post(
     try {
       const settings = await getAppSettings("calls");
       const { aiEnabled } = settings;
-      const teamFirst = !aiEnabled || (settings.ringMemberFirst && isClinicOpen(settings));
+      const teamFirst = !aiEnabled || settings.ringMemberFirst;
       const [ai, ringFor] = await Promise.all([
         aiEnabled ? prepareAiCall({ type, client, number }) : null,
         teamFirst ? membersToRing(client?.id ?? null, !aiEnabled) : [],
@@ -219,7 +219,7 @@ export const callListSelect = {
   status: true,
   handledBy: true,
   user: { select: { id: true, name: true } },
-  client: { select: { id: true, name: true, phone: true } },
+  client: { select: { id: true, name: true, phone: true, doNotCall: true } },
   patient: { select: { id: true, name: true } },
   from: true,
   to: true,

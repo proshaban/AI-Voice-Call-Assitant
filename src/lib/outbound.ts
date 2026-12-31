@@ -28,7 +28,8 @@ async function pickNumber(clientId: string) {
 /** Creates the call's record. Refused while this client is already on a call. */
 export async function createOutboundCall(opts: {
   client: Client;
-  patient: Patient;
+  /** Null: a member calls the client, not about one patient. */
+  patient: Patient | null;
   /** The team member who calls. Null = the AI. */
   userId: string | null;
 }): Promise<Call> {
@@ -47,11 +48,11 @@ export async function createOutboundCall(opts: {
         handledBy: userId ? "member" : "ai",
         userId,
         clientId: client.id,
-        patientId: patient.id,
+        patientId: patient?.id ?? null,
         phoneNumberId: number.id,
         from: number.number,
         to: client.phone,
-        retryCount: userId ? 0 : patient.callAttempts,
+        retryCount: userId ? 0 : (patient?.callAttempts ?? 0),
       },
     });
   });

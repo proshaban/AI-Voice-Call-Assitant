@@ -42,8 +42,8 @@ In `.env`, `ADMIN_EMAIL` replaces `ADMIN_USERNAME`. `/api/admin/*` is now
 **Someone calls the clinic**
 1. Plivo posts to `/api/calls/plivo/inbound`. The dialled number picks the voice
    settings and prompt, the caller's number finds or creates the client.
-2. If `ringMemberFirst` is on and the clinic is open, the portals of team members
-   who are online and not on a call ring first: those responsible for the client's
+2. If `ringMemberFirst` is on, at any hour, the portals of team members who are
+   online and not on a call ring first: those responsible for the client's
    patients, or else everyone who may take calls.
 3. Otherwise, or when all decline or nobody takes it in time, the AI answers on
    the same line.
@@ -125,6 +125,7 @@ and what belongs to those.
 | Portal sends | |
 |---|---|
 | `{ "type": "dial", "patientId" }` | Call a patient |
+| `{ "type": "dial", "clientId" }` | Call a client back, also one without patients |
 | `{ "type": "accept" \| "decline" \| "transfer" \| "hangup", "callId" }` | |
 | `{ "type": "ping" }` | Answered with `pong` |
 | binary | Microphone, PCM16 mono 8 kHz |

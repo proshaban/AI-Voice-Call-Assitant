@@ -94,7 +94,7 @@ const limited = (key: keyof typeof CALL_LIMITS) => int(CALL_LIMITS[key][0], CALL
 const callsSchema = z.strictObject({
   /** Off: the AI neither answers nor makes calls, only the team does. */
   aiEnabled: z.boolean(),
-  /** Clinic opening times, Sunday first. */
+  /** Not used any more: whoever is online is rung at any hour. Version 1.1 of the app still reads it. */
   businessHours: z
     .array(z.strictObject({ open: z.boolean(), start: hhmm, end: hhmm }).refine((d) => d.start < d.end, "start must be before end"))
     .length(7),
@@ -174,12 +174,6 @@ export async function patchAppSettings<K extends keyof Values>(key: K, patch: un
   const value = SCHEMAS[key].parse(merge(await getAppSettings(key), patch));
   await prisma.appSetting.upsert({ where: { key }, create: { key, value }, update: { value } });
   return value as Values[K];
-}
-
-export function isClinicOpen(s: CallSettings, now = new Date()): boolean {
-  const { weekday, time } = istParts(now);
-  const day = s.businessHours[weekday];
-  return day.open && time >= day.start && time < day.end;
 }
 
 export function mayCallNow(s: CallSettings, now = new Date()): boolean {

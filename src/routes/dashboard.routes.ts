@@ -32,7 +32,7 @@ dashboardRouter.get(
       prisma.call.count({ where: { AND: [calls, { status: { in: LIVE } }] } }),
       prisma.call.findMany({
         where: { AND: [calls, { startedAt: today, status: "missed" }] },
-        select: { id: true, from: true, startedAt: true, client: { select: { id: true, name: true } } },
+        select: { id: true, from: true, startedAt: true, client: { select: { id: true, name: true, phone: true, doNotCall: true } } },
         orderBy: { startedAt: "desc" },
         take: 20,
       }),

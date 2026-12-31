@@ -7,7 +7,7 @@ import type { PhoneCall } from "./callRegistry.js";
 import { CallEnd, finishCall, markAnswered } from "./callRecords.js";
 import { endCall, runAi } from "./callSession.js";
 import { callRequests, createOutboundCall, ring } from "./outbound.js";
-import { patientScope } from "./permissions.js";
+import { callScope, clientScope, patientScope, type SessionUser } from "./permissions.js";
 import { PhoneLine } from "./phoneLine.js";
 import { cancelCallRequest, hangupCall } from "./plivo.js";
 import { prisma } from "./prisma.js";
@@ -17,7 +17,7 @@ import { membersWithPhone } from "./push.js";
  * Calls that a team member talks on in the browser (the idea is from TSK India).
  * The portal keeps one WebSocket open; the phone's audio is relayed over it.
  *
- *   portal → server: { type: "dial", patientId }
+ *   portal → server: { type: "dial", patientId } or { type: "dial", clientId, patientId? }
  *                    | { type: "accept" | "decline" | "transfer" | "hangup", callId }
  *                    | { type: "ping" }, and the microphone as binary PCM16 8 kHz
  *   server → portal: { type: "ready" | "ringing" | "dialling" | "connected" | "taken" | "ended"
@@ -96,7 +96,7 @@ export function handleAgentSocket(ws: WebSocket, userId: string): void {
       case "ping":
         return send(agent, { type: "pong" });
       case "dial":
-        return void dial(agent, String(msg.patientId)).catch(failed);
+        return void dial(agent, msg).catch(failed);
       case "accept":
         return void accept(agent, call).catch(failed);
       case "decline":
@@ -254,19 +254,37 @@ function connect(call: MemberCall, agent: Agent | null): void {
   if (line.gone) line.onGone();
 }
 
-// ── Outbound: a member calls a patient ────────────────────────────────────
+// ── Outbound: a member calls a patient, or calls a client back ────────────
 
-async function dial(agent: Agent, patientId: string): Promise<void> {
+type Whom = { clientId?: unknown; patientId?: unknown };
+
+/** Only whom this member may see: the patient, or the client itself or a call with them. */
+async function findWhom(user: SessionUser, { clientId, patientId }: Whom) {
+  if (typeof patientId === "string") {
+    const patient = await prisma.patient.findFirst({
+      where: { AND: [{ id: patientId }, typeof clientId === "string" ? { clientId } : {}, patientScope(user)] },
+      include: { client: true },
+    });
+    if (!patient) throw new Error("Patient not found");
+    return { client: patient.client, patient };
+  }
+  const client =
+    typeof clientId === "string"
+      ? await prisma.client.findFirst({
+          where: { AND: [{ id: clientId }, { OR: [clientScope(user), { calls: { some: callScope(user) } }] }] },
+        })
+      : null;
+  if (!client) throw new Error("Client not found");
+  return { client, patient: null };
+}
+
+async function dial(agent: Agent, whom: Whom): Promise<void> {
   const user = await mayCall(agent.userId);
   if (!user) throw new Error("You don't have permission to make calls");
   if (agent.call) throw new Error("You are already on a call");
-  const patient = await prisma.patient.findFirst({
-    where: { AND: [{ id: patientId }, patientScope(user)] },
-    include: { client: true },
-  });
-  if (!patient) throw new Error("Patient not found");
+  const { client, patient } = await findWhom(user, whom);
   const { aiEnabled } = await getAppSettings("calls");
-  const row = await createOutboundCall({ client: patient.client, patient, userId: user.id });
+  const row = await createOutboundCall({ client, patient, userId: user.id });
   const call: MemberCall = {
     callId: row.id,
     callUuid: null,
@@ -278,8 +296,8 @@ async function dial(agent: Agent, patientId: string): Promise<void> {
     ringFor: new Set(),
     info: {
       direction: "outbound",
-      client: { id: patient.client.id, name: patient.client.name, phone: patient.client.phone },
-      patient: { id: patient.id, name: patient.name },
+      client: { id: client.id, name: client.name, phone: client.phone },
+      patient: patient && { id: patient.id, name: patient.name },
       aiAnswers: aiEnabled,
     },
   };

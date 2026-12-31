@@ -133,6 +133,27 @@ test("member call: given up before the phone is answered", async () => {
   await portal.close();
 });
 
+test("member call: calls a client back who has no patient, only when they may see them", async () => {
+  const boss = await member("Chitra", [...PERMISSIONS, "patients.view_all"]);
+  const client = await good("POST", "/api/clients", { phone: "9822200055", name: "New caller" });
+  const [portal, other] = [await Portal.open(boss.token), await Portal.open(asha.token)];
+  other.send({ type: "dial", clientId: client.id });
+  assert.match((await other.got("error")).message, /not found/);
+  portal.send({ type: "dial", clientId: client.id, patientId: mine.id }); // of another client
+  assert.match((await portal.got("error")).message, /not found/);
+  assert.equal(plivo.placed.length, 0);
+
+  portal.send({ type: "dial", clientId: client.id });
+  const { callId, patient } = await portal.got("dialling");
+  assert.equal(patient, null);
+  assert.equal((await until("the call", () => plivo.placed[0])).to, "919822200055");
+  await quiet();
+  portal.send({ type: "hangup", callId });
+  const row = await until("closed", () => prisma.call.findFirst({ where: { id: callId, endedAt: { not: null } } }));
+  assert.deepEqual([row.clientId, row.patientId, row.userId], [client.id, null, boss.id]);
+  await Promise.all([portal.close(), other.close()]);
+});
+
 test("inbound: with the switch off the AI answers at once, even with the member online", async () => {
   const portal = await Portal.open(asha.token);
   const call = await PhoneCall.dial("ring-0", "919822200001");
@@ -203,7 +224,7 @@ test("inbound: hanging up while it rings is a missed call", async () => {
   await portal.close();
 });
 
-test("inbound: nobody online or the clinic closed, the AI answers at once", async () => {
+test("inbound: nobody online, the AI answers at once; closed hours do not keep the team from being rung", async () => {
   const offline = await PhoneCall.dial("ring-5", "919822200001");
   await until("the AI", () => spoken().length > 0);
   offline.ws.close();
@@ -212,8 +233,10 @@ test("inbound: nobody online or the clinic closed, the AI answers at once", asyn
   await good("PATCH", "/api/settings/calls", { businessHours: OPEN.map((d) => ({ ...d, open: false })) });
   const portal = await Portal.open(asha.token);
   const closed = await PhoneCall.dial("ring-6", "919822200001");
-  await until("the AI", () => spoken().length > 0);
-  assert.ok(!portal.events.some((e) => e.type === "ringing"));
+  const { callId } = await portal.got("ringing");
+  assert.equal(sarvam.chats.length, 0);
+  portal.send({ type: "decline", callId });
+  await until("the AI after a decline", () => spoken().length > 0);
   closed.ws.close();
   await closed.ended();
   await portal.close();
