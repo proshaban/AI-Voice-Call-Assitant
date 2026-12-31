@@ -128,8 +128,10 @@ test("member call: given up before the phone is answered", async () => {
   portal.send({ type: "dial", patientId: mine.id });
   const second = (await portal.got("dialling")).callId;
   await until("the call", () => plivo.placed[1]);
+  await webhook(plivo.placed[1].ring_url.replace(/^https:\/\/[^/]+/, ""), { CallUUID: "mem-na" });
+  await until("the other phone ringing", () => portal.events.find((e) => e.type === "dialling" && e.callId === second && e.phoneRings));
   await webhook(plivo.placed[1].hangup_url.replace(/^https:\/\/[^/]+/, ""), { CallUUID: "mem-na", HangupCauseName: "Busy" });
-  assert.equal((await portal.got("ended", second)).reason, "no_answer");
+  assert.equal((await portal.got("ended", second)).reason, "busy");
   await portal.close();
 });
 

@@ -133,7 +133,7 @@ and what belongs to those.
 
 | Portal receives | |
 |---|---|
-| `ready`, `ringing`, `dialling`, `connected` | |
+| `ready`, `ringing`, `dialling`, `connected` | `dialling` comes again with `phoneRings: true` when the other phone rings, if the network says so |
 | `taken` | A colleague was faster |
 | `ended` with `reason` (and `detail` when the phone never rang), `error` with `message` | |
 | binary | The caller, PCM16 mono 8 kHz |

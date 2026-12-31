@@ -9,7 +9,7 @@ import { registerCall } from "../lib/callRegistry.js";
 import { callsOnLine, finishCall, markAnswered, unanswered } from "../lib/callRecords.js";
 import { clientByPhone } from "../lib/clients.js";
 import { HttpError, ok, okPage, paging, route } from "../lib/http.js";
-import { isMemberWaiting, memberCallEnded, membersToRing } from "../lib/memberCalls.js";
+import { isMemberWaiting, memberCallEnded, memberCallRings, membersToRing } from "../lib/memberCalls.js";
 import { summaryInclude } from "../lib/patients.js";
 import { callScope, need } from "../lib/permissions.js";
 import { callerLocal10, normalizePhone } from "../lib/phone.js";
@@ -167,7 +167,9 @@ callsRouter.post(
   requirePlivoSignature,
   note(async (req) => {
     const id = ownCallId(req);
-    if (id) await learnUuid(id, req.body?.CallUUID);
+    if (!id) return;
+    memberCallRings(id);
+    await learnUuid(id, req.body?.CallUUID);
   }),
 );
 

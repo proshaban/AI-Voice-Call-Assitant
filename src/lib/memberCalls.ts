@@ -350,13 +350,23 @@ export function attachMemberLine(line: PhoneLine, phone: PhoneCall): void {
   }
 }
 
+/** Plivo says that the other phone rings. The same message again, now with `phoneRings`. */
+export function memberCallRings(callId: string): void {
+  const call = calls.get(callId);
+  if (call?.phase !== "dialling" || call.info.phoneRings) return;
+  call.info.phoneRings = true;
+  send(call.agent, { type: "dialling", callId, ...call.info });
+}
+
 /** Causes that mean the phone never rang, for example because the account may not call that country. */
 const NOT_PLACED = /barred|invalid|not allowed|forbidden|permission|unsupported|balance|out of service|fail|error/i;
 
 /** Plivo says the call is over before it had an audio stream. */
 export function memberCallEnded(callId: string, cause = ""): void {
   const call = calls.get(callId);
-  if (call && !call.line) forget(call, "no_answer", NOT_PLACED.test(cause) ? cause : undefined);
+  if (!call || call.line) return;
+  const reason = /busy/i.test(cause) ? "busy" : /reject|declin/i.test(cause) ? "rejected" : "no_answer";
+  forget(call, reason, reason === "no_answer" && NOT_PLACED.test(cause) ? cause : undefined);
 }
 
 // ── The end ───────────────────────────────────────────────────────────────
