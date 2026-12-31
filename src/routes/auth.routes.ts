@@ -13,7 +13,7 @@ const showMe = (user: SessionUser) => ({ ...user, permissions: [...user.permissi
 authRouter.post(
   "/login",
   route(async (req, res) => {
-    const result = await login(req.body?.email, req.body?.password, req.ip ?? "");
+    const result = await login(req.body?.email, req.body?.password, req.ip ?? "", req.body?.device === "phone");
     if (!result.ok) throw new HttpError(result.status, result.error);
     const user = await loadUser(result.userId);
     if (!user) throw new HttpError(401, "Wrong email or password");
@@ -28,6 +28,16 @@ authRouter.get(
     // Everyone may know whether the AI takes and makes calls, also without seeing the settings
     const { aiEnabled } = await getAppSettings("calls");
     ok(res, { ...showMe(req.user), aiEnabled });
+  }),
+);
+
+/** A new 90 days for the phone app, asked for while it is in use. */
+authRouter.post(
+  "/renew",
+  requireLogin,
+  route(async (req, res) => {
+    if (!req.login.phone) throw new HttpError(400, "Only the phone app's login can be renewed");
+    ok(res, issueToken({ id: req.user.id, tokenVersion: req.login.tokenVersion }, true));
   }),
 );
 
@@ -55,6 +65,6 @@ authRouter.post(
         tokenVersion: { increment: 1 },
       },
     });
-    ok(res, issueToken(updated));
+    ok(res, issueToken(updated, req.login.phone));
   }),
 );

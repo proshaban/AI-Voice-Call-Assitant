@@ -23,6 +23,7 @@ import {
 } from "../lib/plivo.js";
 import { kickPostCall } from "../lib/postCall.js";
 import { prisma } from "../lib/prisma.js";
+import { pushWorks, wakePhones } from "../lib/push.js";
 import { clientSearch } from "./clients.routes.js";
 
 export const callsRouter = Router();
@@ -106,6 +107,7 @@ callsRouter.post(
         teamFirst ? membersToRing(client?.id ?? null, !aiEnabled) : [],
       ]);
       if (!ai && !ringFor.length) throw new Error("The AI is turned off and nobody in the team is online");
+      wakePhones(ringFor); // already now: a sleeping phone needs a moment
       return registerCall({ kind: "phone", callId: row.id, callUuid: plivoUuid, client, ai, ringFor });
     } catch (err) {
       await finishCall(row.id, { status: "missed", hangupCause: (err as Error).message, transcript: [] });
@@ -245,6 +247,28 @@ callsRouter.post(
   "/agent-ticket",
   need("calls.make"),
   route(async (req, res) => ok(res, { token: registerCall({ kind: "agent", userId: req.user.id }) }, 201)),
+);
+
+const deviceSchema = z.strictObject({ pushToken: z.string().min(20).max(4096) });
+
+/** Calls ring on this phone from now on, also while the app is closed. */
+callsRouter.put(
+  "/device",
+  need("calls.make"),
+  route(async (req, res) => {
+    const { pushToken } = deviceSchema.parse(req.body);
+    const now = { userId: req.user.id, tokenVersion: req.login.tokenVersion, seenAt: new Date() };
+    await prisma.device.upsert({ where: { pushToken }, create: { pushToken, ...now }, update: now });
+    ok(res, { push: await pushWorks() });
+  }),
+);
+callsRouter.delete(
+  "/device",
+  route(async (req, res) => {
+    const { pushToken } = deviceSchema.parse(req.body);
+    await prisma.device.deleteMany({ where: { pushToken, userId: req.user.id } });
+    ok(res, null);
+  }),
 );
 
 const time = z.iso.datetime({ offset: true }).transform((s) => new Date(s));

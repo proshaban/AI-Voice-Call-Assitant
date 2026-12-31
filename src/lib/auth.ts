@@ -7,6 +7,8 @@ import { encryptionKey } from "./secrets.js";
 /** Team logins: scrypt passwords and signed bearer tokens. */
 
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+/** The phone app has to take calls for weeks without a new login. */
+export const TOKEN_TTL_PHONE_MS = 90 * 24 * 60 * 60 * 1000;
 const MAX_FAILURES = 10;
 /** For one address trying many emails. Higher: a whole clinic can share one address. */
 const MAX_FAILURES_PER_IP = 50;
@@ -35,7 +37,7 @@ export async function checkPassword(password: string, stored: string): Promise<b
 // Compared against when the email is unknown, so both cases take equally long.
 let nobody: Promise<string> | null = null;
 
-// ── Tokens: userId.tokenVersion.expires.signature ─────────────────────────
+// ── Tokens: userId.tokenVersion.expires[.phone].signature ─────────────────
 
 const signingKey = () => Buffer.from(hkdfSync("sha256", encryptionKey(), "clinicmate", "login-token", 32));
 const sign = (payload: string) => createHmac("sha256", signingKey()).update(payload).digest("base64url");
@@ -45,9 +47,9 @@ function same(a: string, b: string): boolean {
   return timingSafeEqual(digest(a), digest(b));
 }
 
-export function issueToken(user: { id: string; tokenVersion: number }) {
-  const expires = Date.now() + TOKEN_TTL_MS;
-  const payload = `${user.id}.${user.tokenVersion}.${expires}`;
+export function issueToken(user: { id: string; tokenVersion: number }, phone = false) {
+  const expires = Date.now() + (phone ? TOKEN_TTL_PHONE_MS : TOKEN_TTL_MS);
+  const payload = `${user.id}.${user.tokenVersion}.${expires}${phone ? ".phone" : ""}`;
   return { token: `${payload}.${sign(payload)}`, expiresAt: new Date(expires).toISOString() };
 }
 
@@ -59,7 +61,7 @@ export type LoginResult =
   | { ok: true; token: string; expiresAt: string; userId: string }
   | { ok: false; status: 401 | 429; error: string };
 
-export async function login(emailInput: unknown, passwordInput: unknown, ip: string): Promise<LoginResult> {
+export async function login(emailInput: unknown, passwordInput: unknown, ip: string, phone = false): Promise<LoginResult> {
   const email = String(emailInput ?? "").trim().toLowerCase().slice(0, 200);
   const password = String(passwordInput ?? "").slice(0, 500);
   const now = Date.now();
@@ -83,7 +85,7 @@ export async function login(emailInput: unknown, passwordInput: unknown, ip: str
   failures.delete(limits[0][0]);
   const perIp = failures.get(ip);
   if (perIp) perIp.count--;
-  return { ok: true, ...issueToken(user), userId: user.id };
+  return { ok: true, ...issueToken(user, phone), userId: user.id };
 }
 
 /** The person as they are now, or null when they can't use the app (any more). */
@@ -100,20 +102,26 @@ export async function loadUser(id: string, tokenVersion?: number): Promise<Sessi
   };
 }
 
-async function userOfToken(token: string): Promise<SessionUser | null> {
+type Login = { user: SessionUser; tokenVersion: number; phone: boolean };
+
+async function loginOfToken(token: string): Promise<Login | null> {
   const parts = token.split(".");
-  if (parts.length !== 4) return null;
-  const [id, version, expires, signature] = parts;
-  if (!same(signature, sign(`${id}.${version}.${expires}`)) || !(Number(expires) > Date.now())) return null;
-  return loadUser(id, Number(version));
+  const signature = parts.pop() ?? "";
+  const [id, version, expires, kind] = parts;
+  const phone = kind === "phone";
+  if (parts.length !== (phone ? 4 : 3)) return null;
+  if (!same(signature, sign(parts.join("."))) || !(Number(expires) > Date.now())) return null;
+  const user = await loadUser(id, Number(version));
+  return user && { user, tokenVersion: Number(version), phone };
 }
 
 export async function requireLogin(req: Request, res: Response, next: NextFunction) {
   try {
     const token = /^Bearer (.+)$/.exec(req.get("authorization") ?? "")?.[1];
-    const user = token ? await userOfToken(token) : null;
-    if (!user) return void res.status(401).json({ success: false, error: "Login required" });
-    req.user = user;
+    const login = token ? await loginOfToken(token) : null;
+    if (!login) return void res.status(401).json({ success: false, error: "Login required" });
+    req.user = login.user;
+    req.login = { tokenVersion: login.tokenVersion, phone: login.phone };
     next();
   } catch (err) {
     next(err);

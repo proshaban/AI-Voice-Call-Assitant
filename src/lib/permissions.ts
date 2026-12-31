@@ -44,6 +44,8 @@ declare global {
   namespace Express {
     interface Request {
       user: SessionUser;
+      /** What the login token says. */
+      login: { tokenVersion: number; phone: boolean };
     }
   }
 }

@@ -39,9 +39,26 @@ model User {
   patients           Patient[]
   calls              Call[]
   summaries          Summary[]
+  devices            Device[]
 
   @@index([roleId])
   @@map("cm_users")
+}
+
+// A phone on which someone takes calls, woken by a push message.
+model Device {
+  id           String   @id @default(uuid())
+  userId       String   @map("user_id")
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Firebase's address of the app on this phone
+  pushToken    String   @unique @map("push_token")
+  // The user's when it was saved: once they differ, the phone's login no longer works
+  tokenVersion Int      @map("token_version")
+  createdAt    DateTime @default(now()) @map("created_at")
+  seenAt       DateTime @default(now()) @map("seen_at")
+
+  @@index([userId])
+  @@map("cm_devices")
 }
 
 // ── Clients and patients ──────────────────────────────────────────────────

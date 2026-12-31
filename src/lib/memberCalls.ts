@@ -11,6 +11,7 @@ import { patientScope } from "./permissions.js";
 import { PhoneLine } from "./phoneLine.js";
 import { cancelCallRequest, hangupCall } from "./plivo.js";
 import { prisma } from "./prisma.js";
+import { membersWithPhone } from "./push.js";
 
 /**
  * Calls that a team member talks on in the browser (the idea is from TSK India).
@@ -133,11 +134,15 @@ function tell(userIds: Iterable<string>, message: object, except?: Agent) {
 
 /**
  * Which members to ring: those responsible for the client's patients, else
- * everyone online. People on another call are left out, unless `evenBusy` and
+ * everyone online: with an open portal, or a phone that a push message wakes. People on another call are left out, unless `evenBusy` and
  * there is nobody else.
  */
 export async function membersToRing(clientId: string | null, evenBusy: boolean): Promise<string[]> {
-  const online = [...new Set([...agents].filter(isOpen).map((a) => a.userId))];
+  const phones = await membersWithPhone().catch((err) => {
+    logError(err);
+    return [];
+  });
+  const online = [...new Set([...[...agents].filter(isOpen).map((a) => a.userId), ...phones])];
   if (!online.length) return [];
   const [allowed, patients] = await Promise.all([
     Promise.all(online.map(mayCall)),

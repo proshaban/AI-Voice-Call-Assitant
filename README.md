@@ -92,7 +92,7 @@ Times are ISO with a timezone (`2027-01-06T11:30:00+05:30`), phone numbers have
 
 | Path | What it does |
 |---|---|
-| `POST /api/auth/login`, `GET /me`, `POST /change-password` | Email and password. New members must change theirs first |
+| `POST /api/auth/login`, `GET /me`, `POST /renew`, `POST /change-password` | Email and password. New members must change theirs first. A login lasts 12 hours; with `"device": "phone"` 90 days, and `renew` starts them again |
 | `GET /api/dashboard` | Today's calls, missed calls, visits, emergencies, patients by status |
 | `/api/clients`, `/:id` | List (`q`), add, profile with patients and calls, change, delete |
 | `/api/patients`, `/:id` | List (`q`, `status`, `assignedTo`, `doctorId`, …), add, change, delete |
@@ -125,7 +125,7 @@ and what belongs to those.
 | Portal sends | |
 |---|---|
 | `{ "type": "dial", "patientId" }` | Call a patient |
-| `{ "type": "accept" \| "decline" \| "hangup", "callId" }` | |
+| `{ "type": "accept" \| "decline" \| "transfer" \| "hangup", "callId" }` | |
 | `{ "type": "ping" }` | Answered with `pong` |
 | binary | Microphone, PCM16 mono 8 kHz |
 
@@ -137,6 +137,16 @@ and what belongs to those.
 | binary | The caller, PCM16 mono 8 kHz |
 
 After a lost connection, open a new socket within 15 seconds and the call goes on.
+
+### Calls on phones
+
+The app saves its Firebase address with `PUT /api/calls/device` (`{ "pushToken" }`)
+and removes it with `DELETE`. Its owner then counts as online while the app is
+closed: a call sends a push message, the app opens the same WebSocket, and the
+call that is ringing is sent to it. The message itself says nothing about the caller.
+
+This needs `FIREBASE_SERVICE_ACCOUNT`. A changed password or a deactivated member
+ends it at once.
 
 ## Trying it without a phone
 
